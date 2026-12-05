@@ -257,6 +257,12 @@ impl DeviceFinder {
     pub fn is_device_name_ignored(&self, name: &str) -> bool {
         self.ignored_names.read().contains(name)
     }
+    /// The device names whose packets are currently ignored, sorted.
+    pub fn ignored_device_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.ignored_names.read().iter().cloned().collect();
+        names.sort();
+        names
+    }
 
     /// Older players can only serve metadata to three other players at a time.
     pub fn is_device_metadata_limited(&self, a: &DeviceAnnouncement) -> bool {

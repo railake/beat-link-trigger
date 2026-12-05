@@ -117,6 +117,7 @@ pub struct Gui {
     show_load_track: bool,
     show_load_settings: bool,
     show_archives: bool,
+    show_ignored: bool,
     archives: ArchivesState,
     shows_open: Vec<bool>,
     midi_outputs: Vec<String>,
@@ -164,6 +165,7 @@ impl Gui {
             show_load_track: false,
             show_load_settings: false,
             show_archives: false,
+            show_ignored: false,
             archives: ArchivesState {
                 paths,
                 key: String::new(),
@@ -413,6 +415,10 @@ impl Gui {
                         ui.close_menu();
                     }
                     ui.separator();
+                    if ui.button("Ignored Devices…").on_hover_text("Ignore packets from devices by the name they announce, for example TCS-SHOWKONTROL.").clicked() {
+                        self.show_ignored = true;
+                        ui.close_menu();
+                    }
                     if ui.button("Opus Quad Metadata Archives…").on_hover_text("Attach or create the archives of USB media needed to get track metadata from an Opus Quad.").clicked() {
                         self.show_archives = true;
                         ui.close_menu();
@@ -1015,6 +1021,24 @@ impl Gui {
         self.show_overlay = open;
     }
 
+    fn ignored_devices_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_ignored;
+        egui::Window::new("Ignored Devices").open(&mut open).show(ctx, |ui| {
+            ui.label("Packets from devices announcing these names are ignored, one name per line.");
+            ui.label("We don't test alongside other software such as ShowKontrol; using both at once is not recommended.");
+            let mut text = self.app.settings.read().ignored_device_names.join("\n");
+            if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(4).hint_text("TCS-SHOWKONTROL")).changed() {
+                self.app.settings.write().ignored_device_names = text.lines().map(str::to_string).collect();
+                self.app.sync_ignored_device_names();
+            }
+            let active = self.app.ignored_device_names();
+            if !active.is_empty() {
+                ui.label(format!("Now ignoring: {}", active.join(", ")));
+            }
+        });
+        self.show_ignored = open;
+    }
+
     fn playlist_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_playlist;
         egui::Window::new("Playlist Writer").open(&mut open).show(ctx, |ui| {
@@ -1030,18 +1054,21 @@ impl Gui {
                 ui.label("Minimum seconds played:");
                 ui.add(egui::DragValue::new(&mut cfg.min_play_seconds).range(0..=600));
             });
+            ui.checkbox(&mut cfg.on_air_only, "Only when On-Air");
             ui.checkbox(&mut cfg.master_only, "Only the tempo master");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut cfg.split, "Start a new file after all players stopped for");
+                ui.add_enabled(cfg.split, egui::DragValue::new(&mut cfg.split_after_minutes).range(1..=720));
+                ui.label("minutes");
+            });
             ui.checkbox(&mut cfg.append, "Append to existing file");
             ui.checkbox(&mut cfg.enabled, "Writing");
             if let Some(f) = self.app.playlist_file() {
                 ui.label(format!("Writing to {}", f.display()));
             }
             if cfg != self.app.settings.read().playlist {
-                let restart = cfg.enabled != self.app.settings.read().playlist.enabled;
                 self.app.settings.write().playlist = cfg;
-                if restart {
-                    self.app.apply_services();
-                }
+                self.app.apply_services();
             }
         });
         self.show_playlist = open;
@@ -1414,7 +1441,7 @@ Functions: midi_note_on(out, note, vel, ch), midi_note_off(out, note, ch), midi_
 midi_send(out, [bytes]), midi_outputs(), osc_send(host, port, address, args), udp_send(host, port, text), \
 tcp_send(host, port, text), send_sync_mode(player, bool), appoint_tempo_master(player), fader_start([start], [stop]), \
 send_on_air([channels]), set_link_tempo(bpm), playback_time(player), attach_metadata_archive(slot, path), \
-detach_metadata_archive(slot), now_ms(), sleep_ms(ms), format_time(ms), \
+detach_metadata_archive(slot), ignore_device_name(name), unignore_device_name(name), now_ms(), sleep_ms(ms), format_time(ms), \
 log_info/log_warn/log_error/log_debug(text), print(text). Set globals[\"use_fixed_sync_bpm\"] to override sync tempo.";
 
 impl eframe::App for Gui {
@@ -1460,6 +1487,9 @@ impl eframe::App for Gui {
         }
         if self.show_archives {
             self.archives_window(ctx);
+        }
+        if self.show_ignored {
+            self.ignored_devices_window(ctx);
         }
         if self.show_logs {
             self.logs_window(ctx);

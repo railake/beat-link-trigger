@@ -2,7 +2,8 @@
 //!
 //! A track is recorded once it stops (or another track replaces it) if it played
 //! for at least the configured number of seconds, optionally only counting time
-//! the channel was on the air, or only the tempo master.
+//! the channel was on the air, or only the tempo master. It can also roll over to
+//! a new file when every player has been stopped for long enough (auto-split).
 
 use beat_link::packets::{CdjStatus, TrackSourceSlot, TrackType};
 use beat_link::TrackData;
@@ -12,6 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The CSV header the Java version writes.
 pub const HEADER: [&str; 8] = ["Title", "Artist", "Album", "Player", "Source", "Started", "Stopped", "Play Time"];
@@ -67,49 +69,109 @@ fn same_track(a: &CdjStatus, b: &CdjStatus) -> bool {
 }
 
 /// Settings for a playlist writer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistOptions {
     pub min_play_seconds: u64,
     pub on_air_only: bool,
     pub master_only: bool,
+    /// Start a new file when a track begins after all players were stopped for
+    /// at least `split_after_minutes`.
+    pub split: bool,
+    pub split_after_minutes: u64,
+}
+
+impl Default for PlaylistOptions {
+    fn default() -> Self {
+        PlaylistOptions { min_play_seconds: 10, on_air_only: false, master_only: false, split: false, split_after_minutes: 30 }
+    }
 }
 
 /// Records played tracks.
 pub struct PlaylistWriter {
-    file: PathBuf,
-    options: PlaylistOptions,
+    /// The file name asked for; split files get a timestamp added to it.
+    requested: PathBuf,
+    file: Mutex<PathBuf>,
+    options: Mutex<PlaylistOptions>,
     playing: Mutex<HashMap<u8, Entry>>,
+    /// When we last saw any player playing.
+    last_playing: Mutex<Option<Instant>>,
+}
+
+/// Pick the file to write: the requested one, or (if it exists and we are not
+/// appending) a new one with a timestamp suffix. Writes the header to new files.
+fn prepare_file(requested: &Path, append: bool) -> io::Result<PathBuf> {
+    let mut file = requested.to_path_buf();
+    if file.exists() && !append {
+        let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "playlist".into());
+        let stamp = chrono::Local::now().format("%Y_%m_%dT%H_%M_%S");
+        file = file.with_file_name(format!("{stem}_{stamp}.csv"));
+    }
+    if !file.exists() {
+        if let Some(parent) = file.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(&file, csv_row(&HEADER.map(String::from)))?;
+    }
+    Ok(file)
 }
 
 impl PlaylistWriter {
     /// Open (or create) a playlist file. If `append` is false and the file exists, a
     /// new file with a timestamp suffix is created, like the Java version.
     pub fn open(file: &Path, append: bool, options: PlaylistOptions) -> io::Result<PlaylistWriter> {
-        let mut file = file.to_path_buf();
-        if file.exists() && !append {
-            let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "playlist".into());
-            let stamp = chrono::Local::now().format("%Y_%m_%dT%H_%M_%S");
-            file = file.with_file_name(format!("{stem}_{stamp}.csv"));
-        }
-        if !file.exists() {
-            if let Some(parent) = file.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            fs::write(&file, csv_row(&HEADER.map(String::from)))?;
-        }
-        Ok(PlaylistWriter { file, options, playing: Mutex::new(HashMap::new()) })
+        let actual = prepare_file(file, append)?;
+        Ok(PlaylistWriter {
+            requested: file.to_path_buf(),
+            file: Mutex::new(actual),
+            options: Mutex::new(options),
+            playing: Mutex::new(HashMap::new()),
+            last_playing: Mutex::new(None),
+        })
     }
 
-    pub fn file(&self) -> &Path {
-        &self.file
+    /// The file currently being written.
+    pub fn file(&self) -> PathBuf {
+        self.file.lock().clone()
+    }
+
+    /// Change the options of a running writer.
+    pub fn set_options(&self, options: PlaylistOptions) {
+        *self.options.lock() = options;
+    }
+
+    pub fn options(&self) -> PlaylistOptions {
+        self.options.lock().clone()
+    }
+
+    /// Roll over to a new file if auto-split is on and every player has been
+    /// stopped for long enough before this one started playing.
+    fn split_if_idle(&self, now: Instant, playing: bool) {
+        let options = self.options();
+        let mut last = self.last_playing.lock();
+        if options.split && playing {
+            if let Some(then) = *last {
+                if now.duration_since(then) >= Duration::from_secs(options.split_after_minutes * 60) {
+                    match prepare_file(&self.requested, false) {
+                        Ok(f) => {
+                            log::info!("All players were stopped for {} minutes or more, starting new playlist file {f:?}", options.split_after_minutes);
+                            *self.file.lock() = f;
+                        }
+                        Err(e) => log::error!("Problem creating new playlist file: {e}"),
+                    }
+                }
+            }
+        }
+        if playing {
+            *last = Some(now);
+        }
     }
 
     fn write_if_played_enough(&self, player: u8, entry: &Entry) {
         let now = chrono::Local::now();
         let played = (now - entry.started).num_seconds().max(0) as u64;
-        if played < self.options.min_play_seconds {
+        if played < self.options.lock().min_play_seconds {
             return;
         }
         let md = entry.data.as_ref().and_then(|d| d.metadata.clone());
@@ -133,19 +195,26 @@ impl PlaylistWriter {
             now.to_rfc2822(),
             format_play_time(played),
         ]);
-        let result = OpenOptions::new().append(true).open(&self.file).and_then(|mut f| f.write_all(row.as_bytes()));
+        let file = self.file();
+        let result = OpenOptions::new().append(true).open(&file).and_then(|mut f| f.write_all(row.as_bytes()));
         if let Err(e) = result {
-            log::error!("Problem adding entry to playlist file {:?}: {e}", self.file);
+            log::error!("Problem adding entry to playlist file {file:?}: {e}");
         }
     }
 
     /// Process a status update (with the player's current track data).
     pub fn handle_status(&self, status: &Arc<CdjStatus>, data: Option<Arc<TrackData>>) {
+        self.handle_status_at(status, data, Instant::now());
+    }
+
+    fn handle_status_at(&self, status: &Arc<CdjStatus>, data: Option<Arc<TrackData>>, now: Instant) {
         let player = status.device_number();
+        self.split_if_idle(now, status.is_playing());
+        let options = self.options();
         let counts = status.is_playing()
             && status.is_track_loaded()
-            && (!self.options.on_air_only || status.is_on_air())
-            && (!self.options.master_only || status.is_tempo_master());
+            && (!options.on_air_only || status.is_on_air())
+            && (!options.master_only || status.is_tempo_master());
         let mut playing = self.playing.lock();
         let replace = match playing.get(&player) {
             Some(entry) => !same_track(&entry.status, status) || !counts,
@@ -218,7 +287,7 @@ mod tests {
     fn writes_played_tracks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("set.csv");
-        let w = PlaylistWriter::open(&path, false, PlaylistOptions { min_play_seconds: 10, on_air_only: true, master_only: false }).unwrap();
+        let w = PlaylistWriter::open(&path, false, PlaylistOptions { min_play_seconds: 10, on_air_only: true, ..Default::default() }).unwrap();
         let data = Arc::new(TrackData {
             metadata: Some(TrackMetadata { title: "One, Two".into(), artist: Some(SearchableItem { id: 1, label: "Band".into() }), ..Default::default() }),
             ..Default::default()
@@ -234,7 +303,44 @@ mod tests {
         assert!(lines[1].starts_with("\"One, Two\",Band,,2,Player 3 USB,"));
         assert!(lines[1].ends_with(",01:15"));
         // Opening again without append creates a new timestamped file.
-        let w2 = PlaylistWriter::open(&path, false, PlaylistOptions { min_play_seconds: 0, on_air_only: false, master_only: false }).unwrap();
-        assert_ne!(w2.file(), path.as_path());
+        let w2 = PlaylistWriter::open(&path, false, PlaylistOptions { min_play_seconds: 0, ..Default::default() }).unwrap();
+        assert_ne!(w2.file(), path);
+    }
+
+    #[test]
+    fn on_air_and_master_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = PlaylistWriter::open(&dir.path().join("p.csv"), false, PlaylistOptions { min_play_seconds: 0, on_air_only: true, ..Default::default() }).unwrap();
+        let off_air = Arc::new(CdjStatusBuilder { device_number: 2, rekordbox_id: 5, track_type: TrackType::Rekordbox, playing: true, on_air: false, ..Default::default() }.build());
+        w.handle_status(&off_air, None);
+        assert!(w.playing.lock().is_empty(), "off-air player must not count when on-air is required");
+        w.set_options(PlaylistOptions { min_play_seconds: 0, master_only: true, ..Default::default() });
+        w.handle_status(&off_air, None);
+        assert!(w.playing.lock().is_empty(), "non-master player must not count when master is required");
+        w.set_options(PlaylistOptions { min_play_seconds: 0, ..Default::default() });
+        w.handle_status(&off_air, None);
+        assert_eq!(w.playing.lock().len(), 1);
+    }
+
+    #[test]
+    fn splits_after_idle_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("night.csv");
+        let opts = PlaylistOptions { min_play_seconds: 0, split: true, split_after_minutes: 30, ..Default::default() };
+        let w = PlaylistWriter::open(&path, false, opts).unwrap();
+        assert_eq!(w.file(), path);
+        let t0 = Instant::now();
+        w.handle_status_at(&status(1, true), None, t0);
+        w.handle_status_at(&status(1, false), None, t0 + Duration::from_secs(60));
+        // Playing again after only ten minutes stays in the same file.
+        w.handle_status_at(&status(2, true), None, t0 + Duration::from_secs(10 * 60));
+        assert_eq!(w.file(), path);
+        w.handle_status_at(&status(2, false), None, t0 + Duration::from_secs(11 * 60));
+        // After 31 idle minutes, a new timestamped file is started.
+        w.handle_status_at(&status(3, true), None, t0 + Duration::from_secs(42 * 60));
+        let rolled = w.file();
+        assert_ne!(rolled, path);
+        assert!(rolled.file_name().unwrap().to_string_lossy().starts_with("night_"));
+        assert!(fs::read_to_string(&rolled).unwrap().starts_with("Title,"));
     }
 }

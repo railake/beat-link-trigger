@@ -516,6 +516,14 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
         o.player_command(crate::outputs::PlayerCommand::MetadataArchive(to_u8(slot, "slot")?, None)).map_err(|e| e.into())
     });
     let o = outputs.clone();
+    engine.register_fn("ignore_device_name", move |name: &str| -> Result<(), Box<EvalAltResult>> {
+        o.player_command(crate::outputs::PlayerCommand::IgnoreDeviceName(name.into(), true)).map_err(|e| e.into())
+    });
+    let o = outputs.clone();
+    engine.register_fn("unignore_device_name", move |name: &str| -> Result<(), Box<EvalAltResult>> {
+        o.player_command(crate::outputs::PlayerCommand::IgnoreDeviceName(name.into(), false)).map_err(|e| e.into())
+    });
+    let o = outputs.clone();
     engine.register_fn("playback_time", move |player: i64| -> Dynamic {
         o.query_time(player as u8).map(Dynamic::from).unwrap_or(Dynamic::UNIT)
     });
