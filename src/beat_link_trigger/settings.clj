@@ -6,6 +6,7 @@
             [beat-link-trigger.players :as players]
             [beat-link-trigger.playlist-writer :as playlist]
             [beat-link-trigger.prefs :as prefs]
+            [beat-link-trigger.util :as util]
             [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str]
@@ -221,11 +222,13 @@
                                                                                    (seesaw/value e)))))])
                                    "wrap"]])]
       (reset! settings-window root)
-      (seesaw/listen root :window-closed (fn [_] (reset! settings-window nil)))
+      (seesaw/listen root
+                     :window-closed (fn [_] (reset! settings-window nil))
+                     :component-moved (fn [_] (util/save-window-position root :settings true)))
       (seesaw/config! root :content settings-panel)
       (seesaw/pack! root)
       (.setResizable root false)
-      (.setLocationRelativeTo root nil) ; TODO: Save/restore this window position?
+      (util/restore-window-position root :settings nil)
       root)))
 
 (defn show-dialog

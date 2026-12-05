@@ -3,6 +3,7 @@
   sending it to players found on the network."
   (:require [beat-link-trigger.prefs :as prefs]
             [beat-link-trigger.track-loader :as track-loader]
+            [beat-link-trigger.util :as util]
             [clojure.string :as str]
             [seesaw.core :as seesaw]
             [seesaw.mig :as mig]
@@ -221,9 +222,12 @@
        (track-loader/build-device-choices players)
        (reset! loader-window root)
        (.addLifecycleListener virtual-cdj stop-listener)
-       (seesaw/listen root :window-closed (fn [_]
-                                            (reset! loader-window nil)
-                                            (remove-listeners)))
+       (seesaw/listen root
+                      :window-closed (fn [_]
+                                       (reset! loader-window nil)
+                                       (remove-listeners))
+                      #{:component-moved :component-resized}
+                      (fn [_] (util/save-window-position root :settings-loader)))
        (seesaw/listen load-button
                       :action-performed
                       (fn [_]
@@ -236,7 +240,7 @@
          (do  ; We made it! Show the window.
            (seesaw/config! root :content layout)
            (seesaw/pack! root)
-           (.setLocationRelativeTo root nil)  ; TODO: Save/restore this window position?
+           (util/restore-window-position root :settings-loader nil)
            root)
          (do  ; Something failed, clean up.
            (remove-listeners)
