@@ -643,8 +643,9 @@ impl App {
                             }
                             Err(e) => log::error!("Unable to open playlist file {file:?}, still writing to the previous one: {e}"),
                         }
-                    } else if let Some(w) = playlist.as_ref() {
-                        // Option changes take effect on the running writer.
+                    }
+                    // Option changes take effect on the running writer (even if switching files failed).
+                    if let Some(w) = playlist.as_ref() {
                         w.set_options(settings.playlist.options());
                     }
                 }
