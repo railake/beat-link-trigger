@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["device-library-plus"]
+# Read encrypted Device Library Plus (exportLibrary.db) databases with SQLCipher.
+device-library-plus = ["dep:rusqlite"]
+
 [dependencies]
 crossbeam-channel.workspace = true
 log.workspace = true
@@ -17,6 +22,8 @@ if-addrs = "0.13"
 mac_address = "1.1"
 socket2 = { version = "0.5", features = ["all"] }
 sha1_smol = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.32", optional = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

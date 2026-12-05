@@ -1,8 +1,21 @@
 //! Presents a virtual player on the network so the real players will send us status
 //! updates, and (optionally) behaves like a real player: sending status, beats,
 //! becoming tempo master, and responding to sync commands.
-//! Port of `org.deepsymmetry.beatlink.VirtualCdj` (minus Opus Quad lighting mode).
+//! Port of `org.deepsymmetry.beatlink.VirtualCdj`, including the Opus Quad
+//! compatibility modes that Java implements in `VirtualRekordbox`.
+//!
+//! When an Opus Quad is on the network there are two ways to work with it:
+//!
+//! * **rekordbox lighting mode** ([`CompatibilityMode::OpusLighting`]): we pose as
+//!   rekordbox asking for lighting data. The Opus Quad then sends status packets for
+//!   its four decks and, when a track is loaded, the track's phrase analysis (PSSI),
+//!   which we match against attached metadata archives to identify the track (the
+//!   ids it reports are not usable on their own).
+//! * **Device Library Plus mode** ([`CompatibilityMode::OpusDatabase`]): when a
+//!   Device Library Plus database key is configured we join normally, and the ids the
+//!   Opus Quad reports are looked up directly in the `exportLibrary.db` of the archive.
 
+use crate::archive::MetadataArchives;
 use crate::beat_finder::{BeatFinder, MasterHandoff, SyncCommand};
 use crate::device_finder::{DeviceFinder, SpecialAnnouncement};
 use crate::listeners::ListenerSet;
@@ -34,6 +47,92 @@ const KEEP_ALIVE_TEMPLATE: [u8; 0x36] = [
     0x6e, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x36, 0x00, 0x01,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x64,
 ];
+
+/// The keep-alive packet we send when posing as rekordbox for the Opus Quad.
+const REKORDBOX_KEEP_ALIVE_TEMPLATE: [u8; 0x36] = [
+    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c, 0x06, 0x00, 0x72, 0x65, 0x6b, 0x6f, 0x72, 0x64, 0x62,
+    0x6f, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x36, 0x17, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x04, 0x08,
+];
+
+/// The device number rekordbox normally uses, which we keep if it is free.
+const REKORDBOX_DEVICE_NUMBER: u8 = 0x17;
+
+/// Length of the packet asking the Opus Quad to send us lighting status.
+const LIGHTING_REQUEST_LENGTH: usize = 296;
+
+/// Build the "rekordbox lighting hello" packet that asks the Opus Quad to send status.
+fn lighting_request_packet() -> [u8; LIGHTING_REQUEST_LENGTH] {
+    let mut p = [0u8; LIGHTING_REQUEST_LENGTH];
+    p[..10].copy_from_slice(&util::MAGIC_HEADER);
+    p[0x0a] = 0x11;
+    p[0x0b..0x14].copy_from_slice(b"rekordbox");
+    p[0x1f] = 0x01;
+    p[0x20..0x29].copy_from_slice(&[0x01, 0x17, 0x01, 0x04, 0x17, 0x01, 0x00, 0x00, 0x00]);
+    for (i, c) in "macbook pro".bytes().enumerate() {
+        p[0x29 + 2 * i] = c;
+    }
+    p
+}
+
+/// The packet asking the Opus Quad to send the phrase analysis (PSSI) of loaded tracks.
+fn pssi_request_packet() -> [u8; 0x2c] {
+    let mut p = [0u8; 0x2c];
+    p[..10].copy_from_slice(&util::MAGIC_HEADER);
+    p[0x0a] = 0x55;
+    p[0x0b..0x14].copy_from_slice(b"rekordbox");
+    p[0x1f] = 0x01;
+    p[0x20..0x2c].copy_from_slice(&[0x00, 0x17, 0x00, 0x08, 0x36, 0x00, 0x00, 0x00, 0x0a, 0x02, 0x03, 0x01]);
+    p
+}
+
+/// Metadata type identifier for PSSI data in Opus Quad metadata packets.
+const OPUS_METADATA_TYPE_PSSI: u8 = 10;
+
+/// How the virtual CDJ is participating in the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum CompatibilityMode {
+    /// A normal Pro DJ Link virtual CDJ.
+    #[default]
+    Standard,
+    /// Posing as rekordbox to receive Opus Quad lighting data; tracks are identified
+    /// by matching phrase analysis against attached metadata archives. We cannot send
+    /// status, beats, or take part in tempo mastering in this mode.
+    OpusLighting,
+    /// Working with an Opus Quad using a Device Library Plus key: we join as a normal
+    /// virtual CDJ, and track ids are looked up in the archives' `exportLibrary.db`.
+    OpusDatabase,
+}
+
+impl CompatibilityMode {
+    /// Whether this is one of the limited Opus Quad modes.
+    pub fn is_opus(self) -> bool {
+        self != CompatibilityMode::Standard
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            CompatibilityMode::Standard => "Pro DJ Link",
+            CompatibilityMode::OpusLighting => "Opus Quad (rekordbox lighting)",
+            CompatibilityMode::OpusDatabase => "Opus Quad (Device Library Plus)",
+        }
+    }
+}
+
+/// What we track to translate Opus Quad status in rekordbox lighting mode.
+#[derive(Default)]
+struct OpusState {
+    /// The last nonzero status-flag byte seen from each raw device number.
+    last_valid_flags: HashMap<u8, u8>,
+    /// The raw rekordbox id last reported by each deck.
+    previous_raw_ids: HashMap<u8, u32>,
+    /// The USB slot whose archive holds the track loaded on each deck.
+    matched_slots: HashMap<u8, u8>,
+    /// The DeviceSQL id of the track loaded on each deck.
+    matched_ids: HashMap<u8, u32>,
+    /// PSSI data being reassembled for each deck.
+    trackers: HashMap<u8, Vec<u8>>,
+}
 
 fn announcement_packet(kind: PacketType, name: &str, body: &[u8]) -> Vec<u8> {
     // Packets on the announcement port carry an extra byte before the device name.
@@ -244,6 +343,11 @@ pub struct VirtualCdj {
     requesting_master_role_from: AtomicU8,
     packet_counter: AtomicU32,
     beat_sender: Mutex<Option<BeatSender>>,
+    archives: Arc<MetadataArchives>,
+    mode: Mutex<CompatibilityMode>,
+    saved_keep_alive: Mutex<Option<[u8; 0x36]>>,
+    lighting_request: Mutex<[u8; LIGHTING_REQUEST_LENGTH]>,
+    opus: Mutex<OpusState>,
     /// Every status update received from a device.
     pub update: ListenerSet<DeviceUpdate>,
     /// The tempo master changed (`None` when there is no master, or we became master).
@@ -291,6 +395,11 @@ impl VirtualCdj {
             requesting_master_role_from: AtomicU8::new(0),
             packet_counter: AtomicU32::new(0),
             beat_sender: Mutex::new(None),
+            archives: Arc::new(MetadataArchives::new()),
+            mode: Mutex::new(CompatibilityMode::Standard),
+            saved_keep_alive: Mutex::new(None),
+            lighting_request: Mutex::new(lighting_request_packet()),
+            opus: Mutex::new(OpusState::default()),
             update: ListenerSet::new(),
             master_changed: ListenerSet::new(),
             tempo_changed: ListenerSet::new(),
@@ -312,7 +421,7 @@ impl VirtualCdj {
         let w = self.me.clone();
         self.device_finder.keep_alive.add(move |a: &DeviceAnnouncement| {
             if let Some(v) = w.upgrade() {
-                if v.is_running() && a.number == v.device_number() {
+                if v.is_running() && v.mode() != CompatibilityMode::OpusLighting && a.number == v.device_number() {
                     v.defend_device_number(a.address);
                 }
             }
@@ -445,6 +554,21 @@ impl VirtualCdj {
         self.running.load(Ordering::SeqCst) && !self.transitioning.load(Ordering::SeqCst)
     }
 
+    /// The metadata archives used to identify and describe tracks played on an Opus Quad.
+    pub fn archives(&self) -> Arc<MetadataArchives> {
+        self.archives.clone()
+    }
+
+    /// How we joined the network (only meaningful while running).
+    pub fn mode(&self) -> CompatibilityMode {
+        *self.mode.lock()
+    }
+
+    /// Whether we are in one of the limited Opus Quad modes.
+    pub fn in_opus_quad_compatibility_mode(&self) -> bool {
+        self.mode().is_opus()
+    }
+
     /// The local address we are using on the DJ Link network.
     pub fn local_address(&self) -> Option<Ipv4Addr> {
         self.runtime.read().as_ref().map(|r| r.interface.address)
@@ -512,6 +636,30 @@ impl VirtualCdj {
             }
         };
         log::info!("Using interface {} with address {}", interface.interface_name, interface.address);
+        let mode = if devices.iter().any(|d| d.is_opus_quad()) {
+            if self.archives.using_device_library_plus() {
+                log::info!("Found an Opus Quad and have a Device Library Plus key: joining in Opus Quad Device Library Plus mode.");
+                CompatibilityMode::OpusDatabase
+            } else {
+                log::info!("Found an Opus Quad: joining in rekordbox lighting mode.");
+                CompatibilityMode::OpusLighting
+            }
+        } else {
+            CompatibilityMode::Standard
+        };
+        *self.mode.lock() = mode;
+        *self.opus.lock() = OpusState::default();
+        if mode == CompatibilityMode::OpusLighting {
+            let mut ka = self.keep_alive.lock();
+            *self.saved_keep_alive.lock() = Some(*ka);
+            *ka = REKORDBOX_KEEP_ALIVE_TEMPLATE;
+            let mut lr = self.lighting_request.lock();
+            *lr = lighting_request_packet();
+            if let Some(mac) = interface.hardware_address {
+                lr[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&mac);
+            }
+            lr[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4].copy_from_slice(&interface.address.octets());
+        }
         {
             let mut ka = self.keep_alive.lock();
             if let Some(mac) = interface.hardware_address {
@@ -524,17 +672,31 @@ impl VirtualCdj {
             self.device_finder.config().ports.update,
         ))?);
         self.device_finder.add_ignored_address(interface.address);
+        if mode == CompatibilityMode::OpusLighting {
+            // Our own broadcasts come back to us from the broadcast address.
+            self.device_finder.add_ignored_address(interface.broadcast);
+        }
         *self.runtime.write() = Some(Runtime { socket: socket.clone(), interface: interface.clone(), matching_interfaces: matching });
         self.running.store(true, Ordering::SeqCst);
 
-        if !self.claim_device_number() {
+        let claimed = match mode {
+            CompatibilityMode::OpusLighting => self.self_assign_rekordbox_number(),
+            _ => self.claim_device_number(),
+        };
+        if !claimed {
             log::warn!("Unable to allocate a device number for the Virtual CDJ, giving up.");
             self.device_finder.remove_ignored_address(interface.address);
+            if mode == CompatibilityMode::OpusLighting {
+                self.device_finder.remove_ignored_address(interface.broadcast);
+            }
             *self.runtime.write() = None;
             self.running.store(false, Ordering::SeqCst);
+            self.restore_keep_alive();
+            *self.mode.lock() = CompatibilityMode::Standard;
             return Err(VirtualCdjError::ClaimFailed);
         }
-        log::info!("Virtual CDJ claimed device number {}", self.device_number());
+        log::info!("Virtual CDJ using device number {} in {} mode", self.device_number(), mode.description());
+        self.archives.set_active(mode.is_opus());
 
         // Status receiver.
         let w = Arc::downgrade(&me);
@@ -581,9 +743,16 @@ impl VirtualCdj {
             let interval = v.settings.lock().announce_interval_ms;
             let dest = v.broadcast_address().unwrap_or(Ipv4Addr::BROADCAST);
             let port = v.device_finder.config().ports.announcement;
+            let lighting = (v.mode() == CompatibilityMode::OpusLighting)
+                .then(|| (*v.lighting_request.lock(), v.device_finder.config().ports.update));
             drop(v);
             if let Err(e) = asock.send_to(&packet, SocketAddrV4::new(dest, port)) {
                 log::warn!("Unable to send announcement packet: {e}");
+            }
+            if let Some((request, update_port)) = lighting {
+                if let Err(e) = asock.send_to(&request, SocketAddrV4::new(dest, update_port)) {
+                    log::warn!("Unable to send rekordbox lighting request packet: {e}");
+                }
             }
             thread::sleep(Duration::from_millis(interval));
         })?;
@@ -603,10 +772,18 @@ impl VirtualCdj {
         let _ = self.set_sending_status(false);
         self.updates.write().clear();
         self.set_tempo_master(None);
+        let mode = self.mode();
         if let Some(rt) = self.runtime.write().take() {
             self.device_finder.remove_ignored_address(rt.interface.address);
+            if mode == CompatibilityMode::OpusLighting {
+                self.device_finder.remove_ignored_address(rt.interface.broadcast);
+            }
         }
         self.running.store(false, Ordering::SeqCst);
+        self.archives.set_active(false);
+        self.restore_keep_alive();
+        *self.mode.lock() = CompatibilityMode::Standard;
+        *self.opus.lock() = OpusState::default();
         let configured = self.settings.lock().device_number;
         self.keep_alive.lock()[DEVICE_NUMBER_OFFSET] = configured;
         self.transitioning.store(false, Ordering::SeqCst);
@@ -649,6 +826,38 @@ impl VirtualCdj {
         }
         log::warn!("Found no unused device numbers between {starting} and 15, giving up.");
         false
+    }
+
+    /// Put back our normal keep-alive packet after posing as rekordbox.
+    fn restore_keep_alive(&self) {
+        if let Some(saved) = self.saved_keep_alive.lock().take() {
+            *self.keep_alive.lock() = saved;
+        }
+    }
+
+    /// Pick the device number to use when posing as rekordbox: there is no claim
+    /// protocol, we just use 0x17 unless something else is using it.
+    fn self_assign_rekordbox_number(&self) -> bool {
+        let watch = self.settings().self_assignment_watch_period.as_millis() as u64;
+        let now = crate::clock::current_time_millis();
+        let started = self.device_finder.first_device_time().unwrap_or(now);
+        if now.saturating_sub(started) < watch {
+            thread::sleep(Duration::from_millis(watch - (now - started)));
+        }
+        let used: HashSet<u8> = self.device_finder.current_devices().iter().map(|d| d.number).collect();
+        let current = self.keep_alive.lock()[DEVICE_NUMBER_OFFSET];
+        let preferred = if current == 0 { REKORDBOX_DEVICE_NUMBER } else { current };
+        let chosen = if used.contains(&preferred) { (0x13..0x28).find(|n| !used.contains(n)) } else { Some(preferred) };
+        match chosen {
+            Some(n) => {
+                self.keep_alive.lock()[DEVICE_NUMBER_OFFSET] = n;
+                true
+            }
+            None => {
+                log::warn!("Found no unused device numbers between 0x13 and 0x27, giving up.");
+                false
+            }
+        }
     }
 
     fn claim_device_number(&self) -> bool {
@@ -790,6 +999,9 @@ impl VirtualCdj {
     }
 
     fn handle_special_announcement(&self, s: &SpecialAnnouncement) {
+        if self.mode() == CompatibilityMode::OpusLighting {
+            return; // rekordbox does not take part in device number negotiation.
+        }
         let data = &s.data;
         match s.kind {
             PacketType::DeviceNumberStage1 => {}
@@ -843,15 +1055,41 @@ impl VirtualCdj {
     // ------------------------------------------------------------------ receiving status
 
     fn build_update(&self, data: &[u8], address: Ipv4Addr) -> Option<DeviceUpdate> {
+        let mode = self.mode();
         match util::validate_header(data, util::UPDATE_PORT)? {
             PacketType::MixerStatus => MixerStatus::parse(data, address).ok().map(|m| DeviceUpdate::Mixer(Arc::new(m))),
+            PacketType::CdjStatus if mode == CompatibilityMode::OpusLighting => {
+                self.build_lighting_status(data, address).map(|s| DeviceUpdate::Cdj(Arc::new(s)))
+            }
             PacketType::CdjStatus => match CdjStatus::parse(data, address) {
-                Ok(s) => Some(DeviceUpdate::Cdj(Arc::new(s))),
+                Ok(mut s) => {
+                    if mode == CompatibilityMode::OpusDatabase {
+                        // Only one USB is supported: the ids are Device Library Plus ids, so
+                        // there is nothing to tell us which slot the track came from.
+                        let source = if s.track_source_player == 0 { 0 } else { 1 };
+                        let present = self.archives.has_archive(1);
+                        let id = s.rekordbox_id;
+                        s.apply_opus_translation(source, id, present);
+                    }
+                    Some(DeviceUpdate::Cdj(Arc::new(s)))
+                }
                 Err(e) => {
                     log::warn!("Ignoring CDJ status packet: {e}");
                     None
                 }
             },
+            PacketType::DeviceRekordboxLightingHelloBytes => {
+                if data.len() >= CdjStatus::MINIMUM_PACKET_SIZE {
+                    CdjStatus::parse(data, address).ok().map(|s| DeviceUpdate::Cdj(Arc::new(s)))
+                } else {
+                    log::debug!("Received Opus Quad hello bytes packet.");
+                    None
+                }
+            }
+            PacketType::OpusMetadata => {
+                self.handle_opus_metadata(data);
+                None
+            }
             PacketType::LoadTrackAck => {
                 log::info!("Received track load acknowledgment from player {}", data.get(0x21).copied().unwrap_or(0));
                 None
@@ -869,6 +1107,112 @@ impl VirtualCdj {
 
     /// Process a device update as if it had arrived from the network. Public so that
     /// tests and simulated devices can feed updates in.
+    /// Interpret an Opus Quad status packet received in rekordbox lighting mode.
+    fn build_lighting_status(&self, data: &[u8], address: Ipv4Addr) -> Option<CdjStatus> {
+        if data.len() < CdjStatus::MINIMUM_PACKET_SIZE {
+            log::warn!("Ignoring too-short CDJ status packet with length {}.", data.len());
+            return None;
+        }
+        let mut bytes = data.to_vec();
+        let raw_device = bytes[0x21];
+        let flags = bytes[CdjStatus::STATUS_FLAGS];
+        let replayed = flags == 0;
+        let mut opus = self.opus.lock();
+        if replayed {
+            match opus.last_valid_flags.get(&raw_device) {
+                Some(f) => bytes[CdjStatus::STATUS_FLAGS] = *f,
+                None => {
+                    log::warn!("Unable to recover from malformed Opus Quad status packet: no valid packet yet from device {raw_device}.");
+                    return None;
+                }
+            }
+        } else {
+            opus.last_valid_flags.insert(raw_device, flags);
+        }
+        let mut status = match CdjStatus::parse(&bytes, address) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("Ignoring CDJ status packet: {e}");
+                return None;
+            }
+        };
+        status.status_flags_replayed = replayed;
+        let deck = status.device_number();
+        let raw_id = status.raw_rekordbox_id();
+        let previous = opus.previous_raw_ids.insert(deck, raw_id).unwrap_or(0);
+        let request_pssi = previous != raw_id && raw_id != 0;
+        if previous != raw_id {
+            opus.matched_slots.remove(&deck);
+            opus.matched_ids.remove(&deck);
+        }
+        if status.header.is_from_opus_quad() && status.raw_track_source_byte() < 16 {
+            let player = util::translate_opus_player_numbers(status.raw_track_source_byte());
+            let (source, id) = if player == 0 {
+                (0, status.rekordbox_id)
+            } else {
+                (opus.matched_slots.get(&deck).copied().unwrap_or(player), opus.matched_ids.get(&player).copied().unwrap_or(0))
+            };
+            // Report whether there is an archive that could describe the track.
+            let present = if source != 0 { self.archives.has_archive(source) } else { !self.archives.attached().is_empty() };
+            status.apply_opus_translation(source, id, present);
+        }
+        drop(opus);
+        if request_pssi {
+            self.request_pssi();
+        }
+        Some(status)
+    }
+
+    /// Ask the Opus Quad to send the phrase analysis of its loaded tracks.
+    fn request_pssi(&self) {
+        let Some(device) = self.device_finder.current_devices().into_iter().next() else { return };
+        let port = self.device_finder.config().ports.update;
+        let rt = self.runtime.read();
+        if let Some(rt) = rt.as_ref() {
+            if let Err(e) = rt.socket.send_to(&pssi_request_packet(), SocketAddrV4::new(device.address, port)) {
+                log::warn!("Cannot send PSSI request: {e}");
+            }
+        }
+    }
+
+    /// Reassemble PSSI data the Opus Quad sends, and match it against the archives.
+    fn handle_opus_metadata(&self, data: &[u8]) {
+        if data.len() < 0x34 {
+            return;
+        }
+        let player = util::translate_opus_player_numbers(data[0x21]);
+        let id_from_opus = util::bytes_to_number(data, 0x28, 4) as u32;
+        if data[0x25] != OPUS_METADATA_TYPE_PSSI {
+            return;
+        }
+        let total = data[0x33].wrapping_sub(1);
+        let number = data[0x31];
+        let complete = {
+            let mut opus = self.opus.lock();
+            let tracker = opus.trackers.entry(player).or_default();
+            tracker.extend_from_slice(&data[0x34..]);
+            if number == total {
+                let mut pssi = std::mem::take(tracker);
+                while pssi.last() == Some(&0) {
+                    pssi.pop();
+                }
+                Some(pssi)
+            } else {
+                None
+            }
+        };
+        let Some(pssi) = complete else { return };
+        match self.archives.match_pssi(&pssi, id_from_opus) {
+            Some((id, slot)) => {
+                log::info!("Identified track on Opus Quad deck {player} as id {id} in the archive for USB {slot}");
+                let mut opus = self.opus.lock();
+                opus.matched_ids.insert(player, id);
+                opus.matched_slots.insert(player, slot);
+            }
+            None => log::info!("No metadata archive has a track matching the phrase analysis from Opus Quad deck {player}"),
+        }
+    }
+
     pub fn process_update(&self, update: DeviceUpdate) {
         self.updates.write().insert(DeviceReference::for_update(&update), update.clone());
         if let DeviceUpdate::Cdj(s) = &update {
@@ -1161,6 +1505,9 @@ impl VirtualCdj {
     /// Start or stop sending status packets (which makes us visible as a real player
     /// that can become tempo master and receive metadata for CDs and unanalyzed tracks).
     pub fn set_sending_status(&self, send: bool) -> Result<(), VirtualCdjError> {
+        if send && self.mode() == CompatibilityMode::OpusLighting {
+            return Err(VirtualCdjError::IllegalState("Cannot send status when in Opus Quad rekordbox lighting mode.".into()));
+        }
         if self.is_sending_status() == send {
             return Ok(());
         }

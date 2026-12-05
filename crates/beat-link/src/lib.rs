@@ -10,6 +10,7 @@
 //! individual components (device finder, beat finder, virtual CDJ, metadata finder
 //! and time finder) that are singletons in the Java implementation.
 
+pub mod archive;
 pub mod beat_finder;
 pub mod clock;
 pub mod data;
@@ -20,6 +21,7 @@ pub mod metadata_finder;
 pub mod metronome;
 pub mod network;
 pub mod packets;
+pub mod pdb;
 pub mod player_settings;
 pub mod time_finder;
 pub mod util;
@@ -31,7 +33,8 @@ pub use metadata_finder::{MetadataFinder, TrackData, TrackUpdate};
 pub use network::NetworkConfig;
 pub use packets::{Beat, CdjStatus, DeviceAnnouncement, DeviceUpdate, MixerStatus, PrecisePosition};
 pub use time_finder::TimeFinder;
-pub use virtual_cdj::{VirtualCdj, VirtualCdjError, VirtualCdjSettings};
+pub use archive::{ArchiveInfo, MetadataArchives};
+pub use virtual_cdj::{CompatibilityMode, VirtualCdj, VirtualCdjError, VirtualCdjSettings};
 
 use std::sync::Arc;
 
@@ -42,6 +45,8 @@ pub struct ProDjLink {
     pub virtual_cdj: Arc<VirtualCdj>,
     pub metadata_finder: Arc<MetadataFinder>,
     pub time_finder: Arc<TimeFinder>,
+    /// Metadata archives describing the media in an Opus Quad's USB slots.
+    pub archives: Arc<MetadataArchives>,
 }
 
 impl ProDjLink {
@@ -52,7 +57,22 @@ impl ProDjLink {
         let virtual_cdj = VirtualCdj::new(device_finder.clone(), beat_finder.clone());
         let metadata_finder = MetadataFinder::new(device_finder.clone(), virtual_cdj.clone());
         let time_finder = TimeFinder::new(&virtual_cdj, &beat_finder, metadata_finder.clone());
-        Arc::new(ProDjLink { device_finder, beat_finder, virtual_cdj, metadata_finder, time_finder })
+        let archives = virtual_cdj.archives();
+        // The XDJ-AZ reports which channels are on the air in beat packets, so make sure
+        // we are listening for them once one shows up.
+        let bf = Arc::downgrade(&beat_finder);
+        device_finder.device_found.add(move |a: &DeviceAnnouncement| {
+            if a.is_xdj_az() {
+                if let Some(bf) = bf.upgrade() {
+                    if !bf.is_running() {
+                        if let Err(e) = bf.start() {
+                            log::error!("Unable to start BeatFinder in presence of XDJ-AZ: {e}");
+                        }
+                    }
+                }
+            }
+        });
+        Arc::new(ProDjLink { device_finder, beat_finder, virtual_cdj, metadata_finder, time_finder, archives })
     }
 
     /// Go online: start finding devices, join as a virtual CDJ, and start the

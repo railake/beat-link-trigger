@@ -505,6 +505,76 @@ impl CueList {
         CueList::sorted(entries)
     }
 
+    /// Parse the body of an ANLZ `PCO2` (extended cue list) tag, which adds comments
+    /// and colors.
+    pub fn from_anlz_pco2(body: &[u8]) -> CueList {
+        let mut entries = Vec::new();
+        if body.len() < 8 {
+            return CueList::default();
+        }
+        let count = bytes_to_number(body, 4, 2) as usize;
+        let mut pos = 8;
+        for _ in 0..count {
+            if pos + 0x2c > body.len() || &body[pos..pos + 4] != b"PCP2" {
+                break;
+            }
+            let len_entry = (bytes_to_number(body, pos + 8, 4) as usize).max(0x2c);
+            let e = &body[pos..(pos + len_entry).min(body.len())];
+            let hot = bytes_to_number(e, 12, 4) as u8;
+            let kind = e[16];
+            let time = bytes_to_number(e, 20, 4) as i64;
+            let loop_time = bytes_to_number(e, 24, 4) as i64;
+            let color_id = e[28];
+            let mut comment = String::new();
+            let mut len_comment = 0usize;
+            if len_entry > 43 && e.len() >= 44 {
+                len_comment = bytes_to_number(e, 40, 4) as usize;
+                if let Some(raw) = e.get(44..44 + len_comment) {
+                    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    comment = String::from_utf16_lossy(&units).trim_end_matches('\0').trim().to_string();
+                }
+            }
+            let byte = |i: usize| e.get(44 + len_comment + i).copied().unwrap_or(0);
+            let (code, r, g, b) = (byte(0), byte(1), byte(2), byte(3));
+            let is_loop = kind == 2;
+            entries.push(CueEntry {
+                hot_cue_number: hot,
+                is_loop,
+                cue_position: time_to_half_frame(time),
+                cue_time: time,
+                loop_position: if is_loop { time_to_half_frame(loop_time) } else { 0 },
+                loop_time: if is_loop { loop_time } else { 0 },
+                comment,
+                color_id: if hot == 0 { color_id } else { 0 },
+                embedded_color: if hot != 0 && (r, g, b) != (0, 0, 0) { Some((r, g, b)) } else { None },
+                rekordbox_color: if hot != 0 { rekordbox_color(code) } else { None },
+            });
+            pos += len_entry;
+        }
+        CueList::sorted(entries)
+    }
+
+    /// Build the cue list from the sections of an analysis file, preferring the
+    /// extended (`PCO2`) tags as beat-link does.
+    pub fn from_anlz_sections(sections: &[AnlzSection]) -> Option<CueList> {
+        let extended: Vec<&AnlzSection> = sections.iter().filter(|s| s.fourcc == "PCO2").collect();
+        let basic: Vec<&AnlzSection> = sections.iter().filter(|s| s.fourcc == "PCOB").collect();
+        if extended.is_empty() && basic.is_empty() {
+            return None;
+        }
+        let mut list = CueList::default();
+        if extended.is_empty() {
+            for s in basic {
+                list = list.merged(CueList::from_anlz_pcob(&s.body));
+            }
+        } else {
+            for s in extended {
+                list = list.merged(CueList::from_anlz_pco2(&s.body));
+            }
+        }
+        Some(list)
+    }
+
     /// Merge two cue lists (e.g. memory points and hot cues).
     pub fn merged(mut self, other: CueList) -> CueList {
         self.entries.extend(other.entries);
@@ -604,6 +674,45 @@ impl WaveformPreview {
     }
 }
 
+impl WaveformPreview {
+    /// Build a preview from analysis file sections in the preferred style, falling
+    /// back to the other styles as beat-link's `OpusProvider` does.
+    pub fn from_anlz_sections(sections: &[AnlzSection], preferred: WaveformStyle) -> Option<WaveformPreview> {
+        let find = |style: WaveformStyle| -> Option<WaveformPreview> {
+            match style {
+                WaveformStyle::Rgb => {
+                    let s = sections.iter().find(|s| s.fourcc == "PWV4")?;
+                    Some(WaveformPreview { style, data: s.waveform_entries()? })
+                }
+                WaveformStyle::ThreeBand => {
+                    let s = sections.iter().find(|s| s.fourcc == "PWV6")?;
+                    Some(WaveformPreview { style, data: s.waveform_entries()? })
+                }
+                WaveformStyle::Blue => {
+                    let s = sections.iter().find(|s| s.fourcc == "PWAV")?;
+                    let len = bytes_to_number(&s.body, 0, 4) as usize;
+                    let raw = s.body.get(8..8 + len)?;
+                    if raw.len() < 400 {
+                        return None;
+                    }
+                    let mut data = Vec::with_capacity(raw.len() * 2);
+                    for b in raw {
+                        data.push(b & 0x1f);
+                        data.push((b >> 5) & 7);
+                    }
+                    Some(WaveformPreview { style, data })
+                }
+            }
+        };
+        let order = match preferred {
+            WaveformStyle::Blue => [WaveformStyle::Blue, WaveformStyle::Rgb, WaveformStyle::ThreeBand],
+            WaveformStyle::Rgb => [WaveformStyle::Rgb, WaveformStyle::ThreeBand, WaveformStyle::Blue],
+            WaveformStyle::ThreeBand => [WaveformStyle::ThreeBand, WaveformStyle::Rgb, WaveformStyle::Blue],
+        };
+        order.into_iter().find_map(find)
+    }
+}
+
 /// A scrolling waveform with 150 segments per second of audio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WaveformDetail {
@@ -621,6 +730,25 @@ impl WaveformDetail {
             WaveformStyle::Rgb => self.data.len() / 2,
             WaveformStyle::ThreeBand => self.data.len() / 3,
         }
+    }
+
+    /// Build a detail waveform from analysis file sections in the preferred style.
+    pub fn from_anlz_sections(sections: &[AnlzSection], preferred: WaveformStyle) -> Option<WaveformDetail> {
+        let find = |style: WaveformStyle| -> Option<WaveformDetail> {
+            let tag = match style {
+                WaveformStyle::Blue => "PWV3",
+                WaveformStyle::Rgb => "PWV5",
+                WaveformStyle::ThreeBand => "PWV7",
+            };
+            let s = sections.iter().find(|s| s.fourcc == tag)?;
+            Some(WaveformDetail { style, data: s.waveform_entries()? })
+        };
+        let order = match preferred {
+            WaveformStyle::Blue => [WaveformStyle::Blue, WaveformStyle::Rgb, WaveformStyle::ThreeBand],
+            WaveformStyle::Rgb => [WaveformStyle::Rgb, WaveformStyle::ThreeBand, WaveformStyle::Blue],
+            WaveformStyle::ThreeBand => [WaveformStyle::ThreeBand, WaveformStyle::Rgb, WaveformStyle::Blue],
+        };
+        order.into_iter().find_map(find)
     }
 
     /// Track length implied by the waveform, in milliseconds.
@@ -660,10 +788,11 @@ impl WaveformDetail {
                     return (0, 0, 0);
                 }
                 let v = bytes_to_number(&self.data, segment * 2, 2) as u16;
-                let red = ((v >> 13) & 7) as u8;
-                let green = ((v >> 10) & 7) as u8;
-                let blue = ((v >> 7) & 7) as u8;
-                (red * 36, green * 36, blue * 36)
+                let red = u32::from((v >> 13) & 7);
+                let green = u32::from((v >> 10) & 7);
+                let blue = u32::from((v >> 7) & 7);
+                // Same channel order and scaling as beat-link's WaveformDetail.
+                ((red * 255 / 7) as u8, (blue * 255 / 7) as u8, (green * 255 / 7) as u8)
             }
             WaveformStyle::ThreeBand => (43, 89, 255),
         }
@@ -715,6 +844,11 @@ impl AnlzSection {
             }
         }
         result
+    }
+
+    /// The first section with a four-character tag.
+    pub fn find<'a>(sections: &'a [AnlzSection], fourcc: &str) -> Option<&'a AnlzSection> {
+        sections.iter().find(|s| s.fourcc == fourcc)
     }
 
     /// The entries of a waveform tag (PWV3/4/5/6/7) whose header has len_entry_bytes,
@@ -946,6 +1080,126 @@ pub fn compute_track_signature(title: &str, artist: Option<&str>, duration: u32,
     h.digest().to_string()
 }
 
+/// Builds rekordbox analysis (ANLZ) files. Used by tests, since there are no
+/// sample exports available to test against.
+#[doc(hidden)]
+pub mod anlz_writer {
+    /// One tagged section: four-character tag and body (after the 12-byte header).
+    pub fn section(fourcc: &str, header_len: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 12);
+        out.extend_from_slice(fourcc.as_bytes());
+        out.extend_from_slice(&header_len.to_be_bytes());
+        out.extend_from_slice(&((body.len() + 12) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A whole file from sections.
+    pub fn file(sections: &[Vec<u8>]) -> Vec<u8> {
+        let len: usize = 0x1c + sections.iter().map(Vec::len).sum::<usize>();
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(b"PMAI");
+        out.extend_from_slice(&0x1cu32.to_be_bytes());
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.resize(0x1c, 0);
+        for s in sections {
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    /// A PQTZ beat grid: (beat within bar, tempo x100, time ms) per beat.
+    pub fn beat_grid(beats: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 4];
+        b.extend_from_slice(&0x80000u32.to_be_bytes());
+        b.extend_from_slice(&(beats.len() as u32).to_be_bytes());
+        for (bar, tempo, time) in beats {
+            b.extend_from_slice(&bar.to_be_bytes());
+            b.extend_from_slice(&tempo.to_be_bytes());
+            b.extend_from_slice(&time.to_be_bytes());
+        }
+        section("PQTZ", 24, &b)
+    }
+
+    /// A PCO2 extended cue list: (hot cue number, time ms, loop end ms, comment).
+    pub fn extended_cues(hot: bool, cues: &[(u8, u32, Option<u32>, &str)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&u32::from(hot).to_be_bytes());
+        b.extend_from_slice(&(cues.len() as u16).to_be_bytes());
+        b.extend_from_slice(&[0, 0]);
+        for (number, time, loop_end, comment) in cues {
+            let utf16: Vec<u8> = comment.encode_utf16().chain(std::iter::once(0)).flat_map(|u| u.to_be_bytes()).collect();
+            let len_entry = 44 + utf16.len() + 4;
+            let mut e = Vec::with_capacity(len_entry);
+            e.extend_from_slice(b"PCP2");
+            e.extend_from_slice(&0x10u32.to_be_bytes());
+            e.extend_from_slice(&(len_entry as u32).to_be_bytes());
+            e.extend_from_slice(&u32::from(*number).to_be_bytes());
+            e.push(if loop_end.is_some() { 2 } else { 1 });
+            e.extend_from_slice(&[0, 0x03, 0xe8]);
+            e.extend_from_slice(&time.to_be_bytes());
+            e.extend_from_slice(&loop_end.unwrap_or(u32::MAX).to_be_bytes());
+            e.push(0);
+            e.extend_from_slice(&[0; 7]);
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(utf16.len() as u32).to_be_bytes());
+            e.extend_from_slice(&utf16);
+            e.extend_from_slice(&[0x2a, 0xff, 0x00, 0x00]);
+            b.extend_from_slice(&e);
+        }
+        section("PCO2", 20, &b)
+    }
+
+    /// A waveform tag with a three-u4 header (PWV3/4/5/7).
+    pub fn waveform(fourcc: &str, entry_bytes: u32, entries: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&entry_bytes.to_be_bytes());
+        b.extend_from_slice(&((entries.len() as u32) / entry_bytes).to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(entries);
+        section(fourcc, 24, &b)
+    }
+
+    /// A PWAV (blue preview) tag of 400 bytes.
+    pub fn blue_preview(data: &[u8; 400]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&400u32.to_be_bytes());
+        b.extend_from_slice(&0x10000u32.to_be_bytes());
+        b.extend_from_slice(data);
+        section("PWAV", 20, &b)
+    }
+
+    /// An unmasked PSSI song structure tag: mood, end beat, (beat, kind) phrases.
+    pub fn song_structure(mood: u16, end_beat: u16, phrases: &[(u16, u16)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&24u32.to_be_bytes());
+        b.extend_from_slice(&(phrases.len() as u16).to_be_bytes());
+        b.extend_from_slice(&mood.to_be_bytes());
+        b.extend_from_slice(&[0; 6]);
+        b.extend_from_slice(&end_beat.to_be_bytes());
+        b.extend_from_slice(&[0, 0, 1, 0]);
+        for (i, (beat, kind)) in phrases.iter().enumerate() {
+            let mut e = [0u8; 24];
+            e[0..2].copy_from_slice(&((i + 1) as u16).to_be_bytes());
+            e[2..4].copy_from_slice(&beat.to_be_bytes());
+            e[4..6].copy_from_slice(&kind.to_be_bytes());
+            b.extend_from_slice(&e);
+        }
+        // rekordbox masks the body (everything after len_entries) in exported files.
+        let c = phrases.len() as u8;
+        let mask: Vec<u8> = [
+            0xCB, 0xE1, 0xEE, 0xFA, 0xE5, 0xEE, 0xAD, 0xEE, 0xE9, 0xD2, 0xE9, 0xEB, 0xE1, 0xE9, 0xF3, 0xE8, 0xE9, 0xF4, 0xE1u8,
+        ]
+        .iter()
+        .map(|m| m.wrapping_add(c))
+        .collect();
+        for (i, byte) in b[6..].iter_mut().enumerate() {
+            *byte ^= mask[i % mask.len()];
+        }
+        section("PSSI", 32, &b)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +1274,51 @@ mod tests {
         assert_eq!(s.len(), 40);
         assert_eq!(s, compute_track_signature("Title", Some("Artist"), 300, &[1, 2, 3, 4], &grid()));
         assert_ne!(s, compute_track_signature("Title", None, 300, &[1, 2, 3, 4], &grid()));
+    }
+
+    #[test]
+    fn anlz_file_decoding() {
+        use super::anlz_writer as w;
+        let ext = w::file(&[
+            w::extended_cues(false, &[(0, 1500, None, "Drop"), (0, 9000, Some(12000), "")]),
+            w::extended_cues(true, &[(1, 500, None, "Hot A")]),
+            w::waveform("PWV4", 6, &[1, 2, 3, 40, 10, 5].repeat(1200)),
+            w::waveform("PWV5", 2, &[0xe4, 0x7c].repeat(3000)),
+            w::song_structure(2, 129, &[(1, 1), (65, 9)]),
+        ]);
+        let sections = AnlzSection::parse_file(&ext);
+        assert_eq!(sections.len(), 5);
+        let cues = CueList::from_anlz_sections(&sections).unwrap();
+        assert_eq!(cues.entries.len(), 3);
+        assert_eq!(cues.entries[0].hot_cue_number, 1);
+        assert_eq!(cues.entries[0].comment, "Hot A");
+        assert_eq!(cues.entries[0].rekordbox_color, rekordbox_color(0x2a));
+        assert_eq!(cues.entries[1].comment, "Drop");
+        assert!(cues.entries[2].is_loop);
+        assert_eq!(cues.entries[2].loop_time, 12000);
+        let preview = WaveformPreview::from_anlz_sections(&sections, WaveformStyle::Rgb).unwrap();
+        assert_eq!(preview.style, WaveformStyle::Rgb);
+        assert_eq!(preview.segment_count(), 1200);
+        assert_eq!(preview.segment_height(0), 40);
+        let detail = WaveformDetail::from_anlz_sections(&sections, WaveformStyle::Rgb).unwrap();
+        assert_eq!(detail.frame_count(), 3000);
+        assert_eq!(detail.total_time(), 20000);
+        let pssi = AnlzSection::find(&sections, "PSSI").unwrap();
+        let ss = SongStructure::from_pssi(&pssi.body).unwrap();
+        assert_eq!(ss.mood, TrackMood::Mid);
+        assert_eq!(ss.phrase_label(&ss.phrases[1]), "Chorus");
+
+        let mut blue = [0u8; 400];
+        blue[0] = 0b101_10011;
+        let dat = w::file(&[w::beat_grid(&[(1, 12800, 100), (2, 12800, 569)]), w::blue_preview(&blue)]);
+        let sections = AnlzSection::parse_file(&dat);
+        let preview = WaveformPreview::from_anlz_sections(&sections, WaveformStyle::Rgb).unwrap();
+        assert_eq!(preview.style, WaveformStyle::Blue, "falls back to the blue preview");
+        assert_eq!(preview.segment_height(0), 0b10011);
+        assert_eq!(preview.segment_color(0), (116, 246, 244));
+        let grid = BeatGrid::from_anlz(&AnlzSection::find(&sections, "PQTZ").unwrap().body).unwrap();
+        assert_eq!(grid.beat_count(), 2);
+        assert_eq!(grid.time_within_track(2), 569);
     }
 
     #[test]

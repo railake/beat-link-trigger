@@ -405,6 +405,9 @@ pub struct CdjStatus {
     pub play_state_3: PlayState3,
     pub firmware_version: String,
     pub handing_master_to_device: u8,
+    /// The Opus Quad sometimes sends a zero status-flag byte; when that happens the
+    /// flags from its previous good packet are replayed and this is set.
+    pub status_flags_replayed: bool,
 }
 
 impl CdjStatus {
@@ -445,8 +448,34 @@ impl CdjStatus {
             play_state_3: PlayState3::from_protocol(data[0x9d]),
             firmware_version: read_name(data, 0x7c, 4),
             handing_master_to_device: data[Self::MASTER_HAND_OFF],
+            status_flags_replayed: false,
             header,
         })
+    }
+
+    /// The raw (untranslated) track-source byte; for the Opus Quad this is the deck the
+    /// track was loaded on rather than a player number.
+    pub fn raw_track_source_byte(&self) -> u8 {
+        self.bytes()[0x28]
+    }
+
+    /// The raw rekordbox id field, before any Opus Quad translation.
+    pub fn raw_rekordbox_id(&self) -> u32 {
+        bytes_to_number(self.bytes(), 0x2c, 4) as u32
+    }
+
+    /// Apply the Opus Quad translations that depend on metadata archives: the track
+    /// source "player" becomes the USB slot whose archive holds the track, the rekordbox
+    /// id becomes the id within that archive, and the local USB state reports whether an
+    /// archive is attached for this deck. Only meaningful for Opus Quad packets.
+    pub fn apply_opus_translation(&mut self, source_player: u8, rekordbox_id: u32, archive_present: bool) {
+        if !self.header.is_from_opus_quad() || self.raw_track_source_byte() >= 16 {
+            return;
+        }
+        self.track_source_player = source_player;
+        self.track_source_slot = TrackSourceSlot::UsbSlot;
+        self.rekordbox_id = rekordbox_id;
+        self.header.bytes[Self::LOCAL_USB_STATE] = if archive_present { 0 } else { 4 };
     }
 
     fn bytes(&self) -> &[u8] {

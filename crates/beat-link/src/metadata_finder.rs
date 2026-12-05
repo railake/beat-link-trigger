@@ -3,6 +3,9 @@
 //! `MetadataFinder`, `BeatGridFinder`, `WaveformFinder`, `ArtFinder`,
 //! `AnalysisTagFinder` and `SignatureFinder` into one component that produces a
 //! single [`TrackData`] per loaded track.
+//!
+//! When working with an Opus Quad (which has no dbserver), track data comes from the
+//! metadata archives attached to the virtual CDJ instead, as `OpusProvider` does in Java.
 
 use crate::data::{
     compute_track_signature, fourcc_protocol_number, AnlzSection, BeatGrid, CueList, DataReference, SongStructure,
@@ -99,6 +102,12 @@ impl MetadataFinder {
             }
         });
         let w = finder.me.clone();
+        virtual_cdj.archives().changed.add(move |slot: &u8| {
+            if let Some(f) = w.upgrade() {
+                f.handle_archive_changed(*slot);
+            }
+        });
+        let w = finder.me.clone();
         device_finder.device_lost.add(move |a: &DeviceAnnouncement| {
             if let Some(f) = w.upgrade() {
                 f.handle_device_lost(a);
@@ -173,6 +182,17 @@ impl MetadataFinder {
         self.ports.lock().remove(&a.address);
     }
 
+    /// An archive was attached to or removed from an Opus Quad USB slot: forget what we
+    /// knew about tracks from that slot so they are looked up again.
+    fn handle_archive_changed(&self, slot: u8) {
+        self.cache.write().retain(|r, _| r.player != slot);
+        let affected: Vec<u8> = self.loaded.read().iter().filter(|(_, r)| r.player == slot).map(|(p, _)| *p).collect();
+        for p in affected {
+            self.loaded.write().remove(&p);
+            self.track_update.deliver(&TrackUpdate { player: p, data: None });
+        }
+    }
+
     fn handle_status(&self, status: &CdjStatus) {
         let player = status.device_number();
         let has_track = status.rekordbox_id != 0
@@ -194,7 +214,7 @@ impl MetadataFinder {
             return;
         }
         self.track_update.deliver(&TrackUpdate { player, data: None });
-        if self.is_passive() {
+        if self.is_passive() && !self.virtual_cdj.archives().is_active() {
             return;
         }
         if !self.in_flight.lock().insert(reference) {
@@ -205,7 +225,7 @@ impl MetadataFinder {
             .name(format!("beat-link metadata fetch {}", reference.rekordbox_id))
             .spawn(move || {
                 if let Some(f) = w.upgrade() {
-                    let result = f.fetch(reference);
+                    let result = f.fetch_from_best_source(reference);
                     f.in_flight.lock().remove(&reference);
                     match result {
                         Ok(data) => {
@@ -218,6 +238,30 @@ impl MetadataFinder {
                 }
             })
             .ok();
+    }
+
+    /// Get track data from an attached metadata archive when working with an Opus Quad,
+    /// otherwise from the source player's dbserver.
+    pub fn fetch_from_best_source(&self, r: DataReference) -> io::Result<TrackData> {
+        let archives = self.virtual_cdj.archives();
+        if archives.is_active() {
+            return archives.track_data(&r).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No metadata archive attached for USB {} has track {}", r.player, r.rekordbox_id),
+                )
+            });
+        }
+        if self.device_finder.latest_announcement_from(r.player).is_some_and(|a| a.is_opus_quad()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The Opus Quad has no dbserver; attach metadata archives to get track data",
+            ));
+        }
+        if self.is_passive() {
+            return Err(io::Error::other("In passive mode; not querying players"));
+        }
+        self.fetch(r)
     }
 
     fn db_port(&self, address: Ipv4Addr) -> io::Result<u16> {
