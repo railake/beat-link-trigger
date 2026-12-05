@@ -45,7 +45,9 @@ Useful options (the first four match the Java version):
 Build without the GUI or MIDI support with
 `cargo build --release --no-default-features` (headless only).
 
-Run the tests with `cargo test --workspace`.
+Run the tests with `cargo test --workspace`. GitHub Actions runs them on Linux,
+macOS and Windows (`.github/workflows/rust.yml`), along with clippy and a
+headless build.
 
 ## What changed for users
 
@@ -55,7 +57,10 @@ Run the tests with `cargo test --workspace`.
   `playing?` → `playing`, `beat?` → `is_beat`, `trigger-active?` → `trigger_active`).
   `locals` and `globals` are shared maps (`locals["count"] = 1`, `globals.increment("n")`).
   Functions cover MIDI, OSC, UDP/TCP, player commands (sync, master, fader start,
-  on-air) and Ableton Link tempo; the expression editor lists them all.
+  on-air), Ableton Link tempo and ignoring devices by name
+  (`ignore_device_name("TCS-SHOWKONTROL")`, the equivalent of the Java
+  `(.addIgnoredDeviceName device-finder ...)`); the expression editor lists them all.
+  Ignored device names can also be saved in the settings (**Network → Ignored Devices…**).
 * **Files are JSON.** Triggers save to `.bltj`, shows to `.blsj`. Java-era `.blt`
   and `.bls` files open directly (or convert with `--convert`): every setting,
   track, cue and MIDI mapping is imported, and each Clojure expression is kept,
@@ -171,7 +176,7 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 | `show`, `show-cues`, `show-util` | `shows.rs`, `gui.rs` | ◐ runtime and an editor for tracks and cues; no graphical cue painting on the waveform |
 | `show-phrases` (phrase triggers) | — | ✗ (song structure data is parsed and available) |
 | `overlay` | `overlay.rs` | ✅ (custom fonts route not ported) |
-| `playlist-writer` | `playlist.rs` | ✅ |
+| `playlist-writer` | `playlist.rs` | ✅ on-air only, tempo master only, and auto-split after an idle period |
 | `simulator` | `simulator.rs` | ✅ |
 | `track-loader` | `gui.rs` Load Track | ◐ by rekordbox ID; no menu browsing |
 | `settings-loader` | `gui.rs` Load Settings | ✅ |

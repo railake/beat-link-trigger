@@ -19,6 +19,8 @@ pub enum PlayerCommand {
     /// Change the Link follow mode: switch to `mode` (resetting its parameters
     /// to defaults) if given, then apply the named parameters.
     FollowMode(Option<crate::follow::FollowMode>, Vec<(String, f64)>),
+    /// Start (`true`) or stop ignoring packets from devices announcing this name.
+    IgnoreDeviceName(String, bool),
 }
 
 type CommandHandler = Box<dyn Fn(PlayerCommand) -> Result<(), String> + Send + Sync>;

@@ -298,15 +298,43 @@ pub struct PlaylistConfig {
     pub file: Option<PathBuf>,
     /// Seconds a track must be on the air before it is written.
     pub min_play_seconds: u64,
+    /// Only count time while the player's channel is on the air.
+    pub on_air_only: bool,
     /// Only record tracks played by the tempo master.
     pub master_only: bool,
+    /// Start a new file when playing resumes after every player was stopped for a while.
+    pub split: bool,
+    /// How many minutes all players must be stopped before splitting.
+    pub split_after_minutes: u64,
     /// Append to an existing file instead of replacing it.
     pub append: bool,
 }
 
+impl PlaylistConfig {
+    /// The options the playlist writer should use.
+    pub fn options(&self) -> crate::playlist::PlaylistOptions {
+        crate::playlist::PlaylistOptions {
+            min_play_seconds: self.min_play_seconds,
+            on_air_only: self.on_air_only,
+            master_only: self.master_only,
+            split: self.split,
+            split_after_minutes: self.split_after_minutes.max(1),
+        }
+    }
+}
+
 impl Default for PlaylistConfig {
     fn default() -> Self {
-        PlaylistConfig { enabled: false, file: None, min_play_seconds: 10, master_only: false, append: false }
+        PlaylistConfig {
+            enabled: false,
+            file: None,
+            min_play_seconds: 10,
+            on_air_only: false,
+            master_only: false,
+            split: false,
+            split_after_minutes: 30,
+            append: false,
+        }
     }
 }
 
@@ -333,6 +361,10 @@ pub struct Settings {
     /// Metadata archives to attach to Opus Quad USB slots (1-3) at startup.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata_archives: BTreeMap<u8, PathBuf>,
+    /// Devices whose packets are ignored, by the name they announce (for example
+    /// `TCS-SHOWKONTROL`, to try to coexist with ShowKontrol).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored_device_names: Vec<String>,
 }
 
 impl Default for Settings {
@@ -349,6 +381,7 @@ impl Default for Settings {
             playlist: PlaylistConfig::default(),
             shows: Vec::new(),
             metadata_archives: BTreeMap::new(),
+            ignored_device_names: Vec::new(),
         }
     }
 }
