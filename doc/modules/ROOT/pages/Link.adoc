@@ -205,6 +205,134 @@ The Sync Mode status indicator again works similarly in this mode to how it work
 
 You can also put any player in Sync mode, or assign it as the Tempo Master, which is the topic of the next section.
 
+[#following-cdjs]
+== How Link Follows the CDJs
+
+Whenever the Ableton Link session is following the Pioneer players (in <<passive-sync,Passive>> or <<full-sync,Full>> Sync Mode with the Link `Sync` checkbox checked, or in <<syncing-triggers,Triggers>> mode while a Link trigger is active), Beat Link Trigger checks the Link timeline against each beat packet it receives from the player it is following, and corrects it when the two drift apart.
+// GUESS: that the follow mode also applies in Triggers mode. The code path (beat-at-time) is shared, but I have not confirmed this on hardware.
+Starting with version 8.1, there are two ways it can make those corrections, called _follow modes_.
+
+=== Jump Only (the Default)
+
+This is how Beat Link Trigger has always worked, and it is still what you get unless you choose otherwise.
+The Link tempo is simply set to match the tempo of the player being followed, and if the start of a beat on the Link timeline is ever off by more than a small fraction of a beat (1.66%, which is under 8 milliseconds at 128 BPM), the Link timeline is jumped to line up with the player again.
+
+This keeps things very tightly aligned, but each jump is an instantaneous shift of the timeline, and depending on the software that is participating in the Link session, you may be able to hear it as a small glitch or stutter in the audio.
+
+[#tempo-if-close]
+=== Tempo if Close
+
+The newer follow mode avoids most of those jumps.
+When the timelines are only slightly out of alignment, instead of jumping, Beat Link Trigger _nudges_ the Link tempo up or down very slightly for a moment so that the Link session speeds up or slows down until it has caught up with the players, then smoothly returns the tempo to match the player again.
+This is much like the way a DJ nudges a jog wheel to bring two tracks back into alignment, and it can provide much cleaner-sounding synchronization for small adjustments.
+
+Jumps still happen in this mode, but only when the timelines have drifted far apart (by default, more than 40% of a beat), for example when the DJ jumps to a hot cue or loop, or a new track starts playing.
+
+Here is how it decides what to do on each beat:
+
+. If the timelines are further apart than the _jump beat threshold_, jump the Link timeline immediately, exactly as in Jump Only mode, and forget the recent history of offsets (it is meaningless after a jump).
+. Otherwise, record how far off the beat was, and keep a rolling record of the last few beats (five, by default).
+Beat packets arrive over the network with some jitter, so a single beat is not trusted on its own; once enough beats have been collected, their median is used instead.
+. If that median offset is larger than the _tempo milliseconds threshold_ (five, by default), start a tempo adjustment that is designed to remove the offset over the _convergence time_ (two seconds, by default).
+The tempo change is eased in and out over the _ramp time_ (half a second at each end, by default) using a smooth curve, so it is not jarring.
+. The tempo is never changed by more than the _tempo change limit_ (2% of the original tempo, by default).
+If the offset is too large to correct within the convergence time without exceeding that limit, the adjustment simply takes longer.
+
+While an adjustment is underway, the Link BPM shown in the Carabiner window will be slightly different from the `Target BPM` on purpose.
+// GUESS: that this difference is visible in the window. The window shows :link-bpm, which carabiner sets to the nudged tempo, but I have not seen it on screen.
+
+[#configuring-follow-mode]
+=== Configuring the Follow Mode
+
+The easiest way to choose and tune the follow mode is to download and xref:Shows.adoc#opening-shows[open] the xref:attachment$AbletonSyncConfig.bls[Ableton Sync Config show] that is embedded in this guide.
+It requires Beat Link Trigger version 8.1 or later.
+Its window looks like this:
+
+// TODO: screenshot of the show window, saved as images/AbletonSyncConfig.png. Placeholder below.
+image:AbletonSyncConfig.png[Ableton Sync Config show,343,344]
+// GUESS: image size taken from the show's saved window size (343 by 344); adjust to the real screenshot.
+
+Changes you make take effect right away, and you can watch and listen to the results while the Link session is synced.
+
+[cols="1,3",options="header"]
+|===
+|Setting
+|What it controls
+
+|Mode
+|`Jump Only` or `Tempo if Close`, as described above.
+All the settings below except the jump beat threshold are only used in `Tempo if Close` mode, and are disabled otherwise.
+
+|Jump beat threshold (%)
+|How far apart (as a percentage of a beat) the timelines can get before the Link timeline is jumped to realign them.
+Can range from 1 to 49.
+The show remembers a separate value for each mode, so switching modes restores the threshold you last used with that mode (2% for Jump Only and 40% for Tempo if Close, unless you change them).
+
+|Tempo ms threshold
+|How many milliseconds (1 to 100) the median offset needs to reach before a tempo nudge starts.
+This must be smaller than the jump beat threshold works out to at the tempo you are playing, or nudging will never get a chance to happen.
+
+|Rolling beats
+|How many recent beats (3 to 9) are used to compute the median offset.
+More beats are better at ignoring network jitter, but take longer to notice real drift.
+
+|Tempo change limit (%)
+|The largest change to the tempo that a nudge is allowed to make, as a percentage of the original tempo (1 to 100).
+
+|Convergence ms
+|How long (200 to 20,000 milliseconds) a nudge should take to bring the timelines back together.
+Shorter times mean faster corrections, but more drastic tempo changes.
+
+|Ramp ms
+|When checked, how long (at least 100 milliseconds, and no more than half the convergence time) to spend easing the tempo change in at the start of a nudge and back out at the end.
+When unchecked, the tempo is changed instantly at both ends.
+
+|Debug beats?
+|When checked, writes a detailed log entry for every beat, showing the offsets, the median, and whether a nudge was started.
+This is useful when tuning the settings or xref:Debugging.adoc#reporting-issues[reporting a problem], but it creates a lot of log output, so leave it off otherwise.
+|===
+
+The show saves your settings when you close it, and puts them back into effect the next time you open it.
+When you close the show, Beat Link Trigger goes back to the follow mode that was in effect before the show was opened, so keep the show open whenever you want your chosen settings to be used.
+Beat Link Trigger automatically reopens any shows that were open when you last quit, so if you simply leave it open, your settings will be in effect every time you start the program.
+
+TIP: If you find good settings for your own gear and software, please share them with us on https://deep-symmetry.zulipchat.com/#narrow/stream/275322-beat-link-trigger[Zulip] so we can improve the defaults!
+
+[#follow-mode-functions]
+=== Follow Mode Functions
+
+If you would rather set the follow mode from your own expressions (for example, in your xref:Expressions_TriggerGlobal.adoc#global-setup-expression[Global Setup Expression]), you can call the same functions the show uses.
+To switch to Tempo if Close mode with all the default settings:
+
+[source,clojure,opts=novalidate]
+----
+(beat-carabiner/set-follow-mode :tempo-if-close)
+----
+
+You can supply any of the settings as keyword arguments after the mode.
+Note that in code, the jump beat threshold and tempo change limit are fractions rather than percentages, and the setting names are `:jump-beat-threshold`, `:tempo-ms-threshold`, `:rolling-beats`, `:convergence-ms`, `:ramp-ms` (use `0` to turn ramping off), and `:tempo-change-limit`:
+
+[source,clojure,opts=novalidate]
+----
+(beat-carabiner/set-follow-mode :tempo-if-close
+                                :jump-beat-threshold 0.3
+                                :convergence-ms 3000)
+----
+
+Calling `set-follow-mode` discards any nudge that is currently in progress.
+To change one or two settings without that disruption, use `adjust-follow-parameters` instead:
+
+[source,clojure,opts=novalidate]
+----
+(beat-carabiner/adjust-follow-parameters :rolling-beats 7)
+----
+
+To go back to the original behavior, call `(beat-carabiner/set-follow-mode :jump-only)`.
+And to find out the current mode and settings, call `(beat-carabiner/get-follow-mode)`, which returns a vector containing the mode keyword and a map of its settings.
+
+// GUESS: whether to credit the collaborator here. The beat-carabiner docstring says the Tempo if Close algorithm was developed with Gabriele Giletta (spelled two ways in the code) to improve sync during Meduza performances.
+The Tempo if Close algorithm was developed in collaboration with Gabriele Giletta, based on analysis of ways to improve synchronization during Meduza performances.
+
 [[sync-control]]
 == Player Sync Control
 
