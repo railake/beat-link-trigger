@@ -1486,12 +1486,51 @@ pub fn configure_startup(gui: &mut Gui, settings: &Settings, show_status: bool, 
 
 /// Run the GUI until the window is closed.
 pub fn run(app: Arc<App>, show_status: bool, show_simulator: bool) -> Result<(), String> {
+    // With eframe's persistence feature, the main window's size and position and
+    // egui's memory (which holds the position and size of every inner window, such
+    // as Settings, Player Status and the editors) are saved on exit and restored
+    // at startup, like the Java version's saved window positions.
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("Beat Link Trigger"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("Beat Link Trigger").with_app_id("beat-link-trigger"),
+        persist_window: true,
         ..Default::default()
     };
     let settings = app.settings.read().clone();
     let mut gui = Gui::new(app);
     configure_startup(&mut gui, &settings, show_status, show_simulator);
     eframe::run_native("Beat Link Trigger", options, Box::new(move |_cc| Ok(Box::new(gui)))).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use eframe::egui;
+
+    fn run_frame(ctx: &egui::Context, pos: Option<egui::Pos2>) -> egui::Rect {
+        let mut rect = egui::Rect::NOTHING;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            let mut w = egui::Window::new("Playlist Writer");
+            if let Some(p) = pos {
+                w = w.current_pos(p);
+            }
+            if let Some(r) = w.show(ctx, |ui| ui.label("x")) {
+                rect = r.response.rect;
+            }
+        });
+        rect
+    }
+
+    /// Inner window positions live in egui's memory, which eframe saves and
+    /// restores when its persistence feature is on.
+    #[test]
+    fn window_positions_survive_saving_memory() {
+        let ctx = egui::Context::default();
+        run_frame(&ctx, Some(egui::pos2(612.0, 345.0)));
+        let saved = ctx.memory(ron::to_string).unwrap();
+
+        let restored = egui::Context::default();
+        restored.memory_mut(|m| *m = ron::from_str(&saved).unwrap());
+        let rect = run_frame(&restored, None);
+        assert_eq!(rect.min, egui::pos2(612.0, 345.0));
+    }
 }
