@@ -56,6 +56,8 @@ pub struct BeatFinder {
     pub master_handoff: ListenerSet<MasterHandoff>,
     pub fader_start: ListenerSet<FaderStart>,
     pub lifecycle: ListenerSet<bool>,
+    /// Called with every packet received on the beat port (before filtering).
+    pub raw_packet: ListenerSet<network::RawPacket>,
 }
 
 impl BeatFinder {
@@ -74,6 +76,7 @@ impl BeatFinder {
             master_handoff: ListenerSet::new(),
             fader_start: ListenerSet::new(),
             lifecycle: ListenerSet::new(),
+            raw_packet: ListenerSet::new(),
         })
     }
 
@@ -96,21 +99,33 @@ impl BeatFinder {
         }
         let config = self.device_finder.config().clone();
         let socket = Arc::new(network::bind_udp(SocketAddrV4::new(config.bind_address, config.ports.beat))?);
+        if let Err(e) = network::enable_arrival_interface(&socket) {
+            log::warn!("Unable to learn which interface beat packets arrive on: {e}");
+        }
         *guard = Some(socket.clone());
         self.running.store(true, Ordering::SeqCst);
         drop(guard);
         let me = Arc::downgrade(self);
         thread::Builder::new().name("beat-link BeatFinder receiver".into()).spawn(move || {
-            let mut buffer = [0u8; 512];
+            let mut buffer = [0u8; network::MAX_PACKET_SIZE];
             loop {
                 let Some(finder) = me.upgrade() else { break };
                 if !finder.is_running() {
                     break;
                 }
-                match socket.recv_from(&mut buffer) {
-                    Ok((len, from)) => {
+                match network::recv_from_with_interface(&socket, &mut buffer) {
+                    Ok((len, from, arrival)) => {
                         if let Some(address) = network::ipv4_of(&from) {
-                            if !finder.device_finder.is_address_ignored(address) {
+                            if !finder.raw_packet.is_empty() {
+                                finder.raw_packet.deliver(&network::RawPacket {
+                                    port: util::BEAT_PORT,
+                                    address,
+                                    interface: arrival,
+                                    bytes: buffer[..len].to_vec(),
+                                });
+                            }
+                            let df = &finder.device_finder;
+                            if !df.is_address_ignored(address) && df.accept_arrival(address, arrival) {
                                 finder.handle_packet(&buffer[..len], address);
                             }
                         }

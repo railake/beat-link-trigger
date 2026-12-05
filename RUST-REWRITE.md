@@ -47,6 +47,21 @@ Build without the GUI or MIDI support with
 
 Run the tests with `cargo test --workspace`.
 
+On macOS the firewall asks once whether `beat-link-trigger` may accept incoming
+connections; allow it, or no DJ Link packets arrive. Quit rekordbox first: it holds
+the DJ Link ports (UDP 50000–50002) on the same computer, and BLT says so when it
+cannot bind them.
+
+To see exactly what your players and mixer send, run the protocol probe. It joins
+as an ordinary virtual CDJ (device 7 or above, sending only keep-alives) and
+reports every device, the interface each is heard on, the first packet of each
+kind and size, flag and on-air changes, loaded track metadata, unrecognized
+packet types, and packet rates:
+
+```bash
+cargo run --release -p beat-link --example probe -- 60 --dump packets.txt
+```
+
 ## What changed for users
 
 * **Expressions are written in [Rhai](https://rhai.rs), not Clojure.** Rhai is a
@@ -105,6 +120,66 @@ Device Library Plus support needs SQLCipher, which is compiled in (with a
 vendored OpenSSL) by the `beat-link` crate's default `device-library-plus`
 feature.
 
+## DJM-A9, CDJ-3000X and CDJ-2000NXS2 (tested on hardware)
+
+Tested on macOS against a DJM-A9 (firmware reporting device 33) with two
+CDJ-2000NXS2s (players 1 and 4) and two CDJ-3000Xs (players 2 and 3, firmware
+1.41), linked over Ethernet. The probe and BLT joined as device 7, and once as 5.
+
+Problems found on the hardware and fixed:
+
+* **Wrong network interface.** A Mac often has two interfaces with link-local
+  (169.254/16) addresses, for example the DJ Link Ethernet and a USB or
+  Thunderbolt adapter, and both "match" the players' subnet. BLT used to take the
+  first match. When that was the wrong one, it saw announcements and beats but no
+  status packets at all. Beat Link now records the interface each packet arrives
+  on (`IP_PKTINFO`). It chooses the interface the devices are actually heard on,
+  pins its sockets to it (`IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux),
+  and drops duplicate copies that arrive on other interfaces.
+* **Truncated CDJ-3000X status.** CDJ-3000X status packets are 0x480 bytes
+  (length field 0x45c), beyond the 1024-byte receive buffer, so they arrived
+  cut short. Every DJ Link socket now reads up to 2048 bytes.
+* **Placeholder MAC address.** macOS hides real MAC addresses from unsigned
+  programs (it reports `02:00:00:00:00:00`), so every copy of BLT announced the
+  same one. When the real address is unavailable, a locally administered address
+  derived from the interface's IP address is announced instead.
+
+Verified working:
+
+* Device discovery and number claiming.
+* Status from all four players.
+* Beats.
+* CDJ-3000X precise positions, about 33 per second per playing deck.
+* Tempo master tracking.
+* Six-channel on-air reports from the DJM-A9. Both the CDJ-3000Xs and the
+  CDJ-2000NXS2s set their own on-air flag from it, so On-Air triggers work on
+  every deck.
+* Metadata from tracks on a CDJ-3000X's SD card: title, artist, beat grid,
+  waveforms, phrase analysis, artwork and cue lists, fetched in about 0.2 s.
+
+Device behavior to know about (none of it is in the published protocol analysis):
+
+* **The DJM-A9 never sends mixer status packets** (type 0x29) to a virtual CDJ,
+  so it never appears as a tempo master or in mixer-status-based triggers.
+* **DJM-A9 on-air report.** It goes to port 50001 as type 0x03 (0x35 bytes),
+  about 3.4 times a second. It carries channels 1–4 at 0x24–0x27 and 5–6 at
+  0x2d–0x2e; these follow the faders.
+* **DJM-A9 audio-signal bytes.** Bytes 0x28–0x2b are per-channel "audio present"
+  flags. With channel 1's fader up and nothing playing on deck 1, 0x24 was 1 but
+  0x28 was 0. They also drop out during quiet passages. Byte 0x2c is the same
+  for the master output: it went to 0 when no channel had audio. These are not
+  interpreted yet.
+* The DJM-A9 sometimes sends an undocumented type 0x30 packet (0x24 bytes, no
+  payload) to port 50002 once a second; it is ignored.
+* **CDJ-3000X track ids appear 6–8 s after BLT joins.** Each CDJ-3000X first sends
+  14 undocumented type 0x80 packets to port 50002 (every 250 ms). They name the
+  player and our device number. No reply format is known, so none is sent. Until
+  about 3–5 s after the last of them, its status reports no track loaded, so
+  track-based triggers and metadata start only then. A legacy 0x124-byte status
+  packet sometimes arrives first and reports the track in slot 7 instead of 2.
+* Asked for the cue list of a track that has no cues, a CDJ-3000X replies with
+  status 50 and an empty list, to both the extended and the legacy request.
+
 ## Parity ledger
 
 Status: ✅ ported, ◐ partially ported, ✗ not ported.
@@ -161,7 +236,8 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 
 ## How this rewrite was verified
 
-Unit and integration tests (`cargo test --workspace`, 74 tests) cover packet
+Unit and integration tests (`cargo test --workspace`: 80 unit tests, plus the two
+Linux-only integration suites described below) cover interface selection, packet
 round-trips, the dbserver message format, beat grids, cue lists, song structure
 unmasking, the metronome, MIDI byte output, OSC, Carabiner's protocol, EDN/`.blt`
 import, `.bls` show import, trigger semantics (Any/Master/specific player
@@ -191,8 +267,11 @@ The rewrite was also examined with [REA](https://github.com/morluto/rea)
 (Reverse Engineer Anything); see [`docs/rust-rewrite/rea-evidence.md`](docs/rust-rewrite/rea-evidence.md)
 for what was captured and what it shows.
 
-Not verified here: behavior against real Pioneer/AlphaTheta hardware (including
-the Opus Quad and XDJ-AZ), real rekordbox exports (the `export.pdb`, ANLZ and
-`exportLibrary.db` fixtures are generated by the tests from the published format
-descriptions and the queries beat-link makes), real MIDI devices, a real
-Carabiner/Ableton Link session, and macOS/Windows builds.
+The protocol layer was also tested on macOS against a DJM-A9, CDJ-3000Xs and
+CDJ-2000NXS2s; see [above](#djm-a9-cdj-3000x-and-cdj-2000nxs2-tested-on-hardware).
+
+Not verified here: other hardware (including the Opus Quad and XDJ-AZ), the full
+application (triggers, shows, MIDI) on real hardware, real rekordbox export files
+(the `export.pdb`, ANLZ and `exportLibrary.db` fixtures are generated by the tests
+from the published format descriptions and the queries beat-link makes), real
+MIDI devices, a real Carabiner/Ableton Link session, and Windows builds.

@@ -408,6 +408,8 @@ impl App {
             *s = OnlineState::Connecting;
         }
         let w = self.me.clone();
+        // While retrying, report each distinct problem once rather than every attempt.
+        let mut last_problem: Option<String> = None;
         thread::Builder::new()
             .name("Going online".into())
             .spawn(move || loop {
@@ -455,7 +457,13 @@ impl App {
                         thread::sleep(Duration::from_millis(500));
                     }
                     Err(e) => {
-                        log::warn!("Unable to go online: {e}; will retry.");
+                        let problem = e.to_string();
+                        if last_problem.as_deref() == Some(problem.as_str()) {
+                            log::debug!("Still unable to go online: {problem}; will retry.");
+                        } else {
+                            log::warn!("Unable to go online: {problem}; will retry.");
+                            last_problem = Some(problem);
+                        }
                         app.link.go_offline();
                         drop(app);
                         thread::sleep(Duration::from_secs(2));
