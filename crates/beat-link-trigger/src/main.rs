@@ -6,7 +6,7 @@ use beat_link_trigger::app::{App, AppOptions};
 use beat_link_trigger::config::{self, Settings};
 use beat_link_trigger::{logs, VERSION};
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,9 +50,19 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     convert: Option<PathBuf>,
 
-    /// Where to write the converted file (defaults to the input with a new extension).
-    #[arg(long, value_name = "FILE", requires = "convert")]
+    /// Where to write the file made by --convert or --create-archive (defaults to the
+    /// input with a new extension).
+    #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+
+    /// Summarize mounted rekordbox media (a USB drive, or its PIONEER folder) into a
+    /// metadata archive for working with an Opus Quad, then exit.
+    #[arg(long, value_name = "MEDIA", conflicts_with = "convert")]
+    create_archive: Option<PathBuf>,
+
+    /// Attach a metadata archive to an Opus Quad USB slot (1-3); may be repeated.
+    #[arg(long = "archive", value_name = "SLOT=FILE", value_parser = parse_archive_arg)]
+    archives: Vec<(u8, PathBuf)>,
 
     /// Compile every expression in the configuration, report problems, and exit.
     #[arg(long)]
@@ -65,6 +75,41 @@ struct Cli {
     /// Logging level (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
     log_level: log::LevelFilter,
+}
+
+fn parse_archive_arg(arg: &str) -> Result<(u8, PathBuf), String> {
+    let (slot, file) = arg.split_once('=').ok_or("expected SLOT=FILE, for example 1=usb1.blm")?;
+    let slot: u8 = slot.trim().parse().map_err(|_| format!("{slot:?} is not a USB slot number"))?;
+    if !(1..=beat_link::archive::OPUS_USB_SLOTS).contains(&slot) {
+        return Err(format!("the Opus Quad has USB slots 1 to {}", beat_link::archive::OPUS_USB_SLOTS));
+    }
+    Ok((slot, PathBuf::from(file)))
+}
+
+fn create_archive(media: &Path, output: Option<&PathBuf>) -> Result<PathBuf, String> {
+    let out = match output {
+        Some(o) => o.clone(),
+        None => {
+            let name = media
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .filter(|n| !n.eq_ignore_ascii_case("PIONEER"))
+                .unwrap_or_else(|| "metadata".into());
+            PathBuf::from(format!("{name}.{}", beat_link::archive::ARCHIVE_EXTENSION))
+        }
+    };
+    let mut last_percent = u64::MAX;
+    beat_link::archive::create_archive(media, &out, |done, total| {
+        let percent = (done * 100).checked_div(total).unwrap_or(100);
+        if percent / 10 != last_percent / 10 {
+            last_percent = percent;
+            println!("Archiving {}: {percent}% ({} of {} KB)", media.display(), done / 1024, total / 1024);
+        }
+        true
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn convert(input: &PathBuf, output: Option<&PathBuf>) -> Result<PathBuf, String> {
@@ -90,6 +135,23 @@ fn main() {
     let cli = Cli::parse();
     logs::init(cli.log_level, logs::log_file_path());
     log::info!("Beat Link Trigger {VERSION} starting.");
+
+    if let Some(media) = &cli.create_archive {
+        match create_archive(media, cli.output.as_ref()) {
+            Ok(out) => {
+                println!("Wrote metadata archive {}", out.display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("Unable to create metadata archive: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if cli.output.is_some() && cli.convert.is_none() {
+        eprintln!("--output is used with --convert or --create-archive");
+        std::process::exit(1);
+    }
 
     if let Some(input) = &cli.convert {
         match convert(input, cli.output.as_ref()) {
@@ -137,7 +199,15 @@ fn main() {
         }
     }
 
-    let app = App::new(settings.clone(), AppOptions { device_number: cli.device_number, ..Default::default() });
+    for (slot, path) in &cli.archives {
+        settings.metadata_archives.insert(*slot, path.clone());
+    }
+    let options = AppOptions {
+        device_number: cli.device_number,
+        database_key: config::load_database_key(),
+        ..Default::default()
+    };
+    let app = App::new(settings.clone(), options);
     if config_path.extension().map(|e| e == "bltj").unwrap_or(false) {
         *app.settings_path.write() = Some(config_path.clone());
     }

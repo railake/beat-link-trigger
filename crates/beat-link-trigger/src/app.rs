@@ -12,8 +12,8 @@ use crate::playlist::{PlaylistOptions, PlaylistWriter};
 use crate::shows::{Show, ShowRunner};
 use crate::simulator::{SimEvent, Simulator};
 use crate::triggers::{Environment, TriggerEngine};
-use beat_link::packets::{Beat, CdjStatus, DeviceUpdate};
-use beat_link::{NetworkConfig, ProDjLink, TrackData, VirtualCdjSettings};
+use beat_link::packets::{Beat, CdjStatus, DeviceUpdate, TrackSourceSlot, TrackType};
+use beat_link::{ArchiveInfo, CompatibilityMode, MetadataArchives, NetworkConfig, ProDjLink, TrackData, VirtualCdjSettings};
 use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,8 @@ pub struct AppOptions {
     pub network: NetworkConfig,
     /// Device number to claim (0 for automatic).
     pub device_number: u8,
+    /// Key for Device Library Plus databases (see [`crate::config::load_database_key`]).
+    pub database_key: Option<String>,
 }
 
 /// The application.
@@ -56,6 +58,27 @@ pub struct App {
     state: Mutex<OnlineState>,
     want_online: AtomicBool,
     options: AppOptions,
+}
+
+/// How to label a media slot of a player, given the player's device name. The XDJ-XZ
+/// and XDJ-AZ have two USB slots, which they report using other slot numbers.
+pub fn slot_label(device_name: &str, slot: TrackSourceSlot) -> &'static str {
+    let xz = device_name == "XDJ-XZ";
+    let az = device_name == beat_link::packets::XDJ_AZ_NAME;
+    match slot {
+        TrackSourceSlot::SdSlot if xz => "USB 1",
+        TrackSourceSlot::UsbSlot if xz => "USB 2",
+        TrackSourceSlot::UsbSlot if az => "USB 1",
+        TrackSourceSlot::SdSlot if az => "USB 2",
+        TrackSourceSlot::NoTrack => "no track",
+        TrackSourceSlot::CdSlot => "CD",
+        TrackSourceSlot::SdSlot => "SD",
+        TrackSourceSlot::UsbSlot => "USB",
+        TrackSourceSlot::Usb2Slot => "USB 2",
+        TrackSourceSlot::Collection => "rekordbox collection",
+        TrackSourceSlot::BeatportLinkStreaming | TrackSourceSlot::BeatportLinkStreamingAz => "Beatport LINK",
+        TrackSourceSlot::Unknown => "unknown slot",
+    }
 }
 
 struct AppEnvironment(Weak<App>);
@@ -112,6 +135,8 @@ impl App {
         app.triggers.set_environment(Arc::new(AppEnvironment(app.me.clone())));
         app.triggers.set_carabiner(Some(app.carabiner.clone()));
         app.carabiner.configure(&settings.carabiner);
+        app.link.archives.set_database_key(app.options.database_key.clone());
+        app.sync_archives();
         app.triggers.load(&settings);
         for path in settings.shows.clone() {
             if let Err(e) = app.open_show(&path) {
@@ -236,7 +261,100 @@ impl App {
             }
             PlayerCommand::OnAir(set) => vcdj.send_on_air_command(&set).map_err(|e| e.to_string()),
             PlayerCommand::LinkTempo(bpm) => self.carabiner.set_link_tempo(bpm),
+            PlayerCommand::MetadataArchive(slot, Some(path)) => self.attach_archive(slot, &path).map(|_| ()),
+            PlayerCommand::MetadataArchive(slot, None) => {
+                self.detach_archive(slot);
+                Ok(())
+            }
         }
+    }
+
+    // ------------------------------------------------------------------ Opus Quad metadata archives
+
+    /// The metadata archives standing in for the media in an Opus Quad's USB slots.
+    pub fn archives(&self) -> Arc<MetadataArchives> {
+        self.link.archives.clone()
+    }
+
+    /// How we joined the network, when online.
+    pub fn compatibility_mode(&self) -> Option<CompatibilityMode> {
+        self.is_online().then(|| self.link.virtual_cdj.mode())
+    }
+
+    /// Attach a metadata archive to an Opus Quad USB slot (1-3), remembering it in the settings.
+    pub fn attach_archive(&self, slot: u8, path: &Path) -> Result<ArchiveInfo, String> {
+        let info = self.link.archives.attach(slot, path).map_err(|e| e.to_string())?;
+        self.settings.write().metadata_archives.insert(slot, path.to_path_buf());
+        Ok(info)
+    }
+
+    /// Remove the metadata archive from an Opus Quad USB slot.
+    pub fn detach_archive(&self, slot: u8) {
+        self.link.archives.detach(slot);
+        self.settings.write().metadata_archives.remove(&slot);
+    }
+
+    /// Make the attached archives match the settings.
+    fn sync_archives(&self) {
+        let wanted = self.settings.read().metadata_archives.clone();
+        for info in self.link.archives.attached() {
+            if wanted.get(&info.slot) != Some(&info.path) {
+                self.link.archives.detach(info.slot);
+            }
+        }
+        for (slot, path) in wanted {
+            if self.link.archives.info(slot).is_none() {
+                if let Err(e) = self.link.archives.attach(slot, &path) {
+                    log::error!("Unable to attach metadata archive {path:?} to USB {slot}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Describe where the track loaded on a player came from, if it has one.
+    pub fn track_source_description(&self, status: &CdjStatus) -> Option<String> {
+        if status.track_type == TrackType::NoTrack || status.track_source_player == 0 {
+            return None;
+        }
+        let source = status.track_source_player;
+        if status.header.is_from_opus_quad() && self.compatibility_mode().is_some_and(CompatibilityMode::is_opus) {
+            let archive = self
+                .link
+                .archives
+                .info(source)
+                .and_then(|i| i.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "no metadata archive".into());
+            return Some(format!("Opus Quad USB {source} ({archive})"));
+        }
+        let name = self
+            .link
+            .device_finder
+            .latest_announcement_from(source)
+            .map(|a| a.name)
+            .unwrap_or_else(|| status.device_name().to_string());
+        Some(format!("Player {source} {}", slot_label(&name, status.track_source_slot)))
+    }
+
+    /// Whether a Device Library Plus database key is configured.
+    pub fn has_database_key(&self) -> bool {
+        self.link.archives.using_device_library_plus()
+    }
+
+    /// Set (or clear) the Device Library Plus database key, optionally storing it for
+    /// future runs, and reattach archives so they use (or stop using) their
+    /// `exportLibrary.db`. The Opus Quad mode changes the next time we go online.
+    pub fn set_database_key(&self, key: Option<String>, persist: bool) -> std::io::Result<()> {
+        let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        if persist {
+            crate::config::store_database_key(key.as_deref())?;
+        }
+        self.link.archives.set_database_key(key);
+        for info in self.link.archives.attached() {
+            if let Err(e) = self.link.archives.attach(info.slot, &info.path) {
+                log::error!("Unable to reattach metadata archive {:?} to USB {}: {e}", info.path, info.slot);
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ queries
@@ -308,7 +426,16 @@ impl App {
                 };
                 match app.link.go_online(vsettings) {
                     Ok(()) => {
-                        if settings.send_status {
+                        let mode = app.link.virtual_cdj.mode();
+                        if mode.is_opus() {
+                            log::info!("Working with an Opus Quad in {} mode.", mode.description());
+                            if app.link.archives.attached().is_empty() {
+                                log::warn!("No metadata archives are attached, so track metadata will not be available for the Opus Quad.");
+                            }
+                        }
+                        if settings.send_status && mode == CompatibilityMode::OpusLighting {
+                            log::warn!("Not sending status packets: that is impossible in Opus Quad rekordbox lighting mode.");
+                        } else if settings.send_status {
                             if let Err(e) = app.link.virtual_cdj.set_sending_status(true) {
                                 log::warn!("Unable to send status packets: {e}");
                             }
@@ -370,6 +497,7 @@ impl App {
     pub fn apply_settings(&self, settings: Settings) {
         *self.settings.write() = settings.clone();
         self.carabiner.configure(&settings.carabiner);
+        self.sync_archives();
         self.triggers.load(&settings);
         self.apply_services();
     }
@@ -561,15 +689,56 @@ mod tests {
     use crate::config::{EnabledMode, PlayerChoice, TriggerConfig};
 
     #[test]
-    fn simulator_drives_triggers_and_overlay_params() {
+    fn slot_labels_follow_the_hardware() {
+        assert_eq!(slot_label("CDJ-3000", TrackSourceSlot::SdSlot), "SD");
+        assert_eq!(slot_label("CDJ-3000", TrackSourceSlot::UsbSlot), "USB");
+        assert_eq!(slot_label("XDJ-XZ", TrackSourceSlot::SdSlot), "USB 1");
+        assert_eq!(slot_label("XDJ-XZ", TrackSourceSlot::UsbSlot), "USB 2");
+        assert_eq!(slot_label("XDJ-AZ", TrackSourceSlot::UsbSlot), "USB 1");
+        assert_eq!(slot_label("XDJ-AZ", TrackSourceSlot::Usb2Slot), "USB 2");
+        assert_eq!(slot_label("XDJ-AZ", TrackSourceSlot::BeatportLinkStreamingAz), "Beatport LINK");
+    }
+
+    #[test]
+    fn metadata_archives_follow_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let usb = dir.path().join("usb");
+        beat_link::archive::testing::write_usb(&usb, 2);
+        let blm = dir.path().join("usb.blm");
+        beat_link::archive::create_archive(&usb, &blm, |_, _| true).unwrap();
+
         let mut settings = Settings::default();
-        settings.triggers = vec![TriggerConfig {
-            players: PlayerChoice::Master,
-            enabled: EnabledMode::Always,
-            output: Some("Test".into()),
-            expressions: [("beat".to_string(), "globals.increment(\"beats\");".to_string())].into_iter().collect(),
+        settings.metadata_archives.insert(3, blm.clone());
+        let app = App::new(settings, AppOptions::default());
+        assert_eq!(app.archives().info(3).unwrap().track_count, 2);
+        assert!(app.attach_archive(4, &blm).is_err(), "the Opus Quad has three USB slots");
+        app.attach_archive(1, &blm).unwrap();
+        assert_eq!(app.current_settings().metadata_archives.len(), 2);
+
+        // Expressions can attach and remove archives too.
+        let engine = &app.expressions;
+        engine.engine().eval::<()>("detach_metadata_archive(3)").unwrap();
+        assert!(app.archives().info(3).is_none());
+        assert_eq!(app.current_settings().metadata_archives.keys().copied().collect::<Vec<_>>(), vec![1]);
+
+        // Loading settings without archives detaches them.
+        app.apply_settings(Settings::default());
+        assert!(app.archives().attached().is_empty());
+        app.shutdown();
+    }
+
+    #[test]
+    fn simulator_drives_triggers_and_overlay_params() {
+        let settings = Settings {
+            triggers: vec![TriggerConfig {
+                players: PlayerChoice::Master,
+                enabled: EnabledMode::Always,
+                output: Some("Test".into()),
+                expressions: [("beat".to_string(), "globals.increment(\"beats\");".to_string())].into_iter().collect(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
         let app = App::new(settings, AppOptions::default());
         app.outputs.midi.set_record_only(true);
         let n = app.simulator.add_player().unwrap();

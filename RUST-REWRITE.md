@@ -39,6 +39,8 @@ Useful options (the first four match the Java version):
 | `--convert FILE` | Convert a Java `.blt` trigger file or `.bls` show to the new JSON formats. |
 | `--check` | Compile every expression and report problems. |
 | `--report FILE` | Write the expression report as HTML. |
+| `--archive SLOT=FILE` | Attach a metadata archive to an Opus Quad USB slot (1-3); repeatable, and remembered. |
+| `--create-archive MEDIA` | Archive mounted rekordbox media for the Opus Quad and exit (name the file with `--output`). |
 
 Build without the GUI or MIDI support with
 `cargo build --release --no-default-features` (headless only).
@@ -67,6 +69,42 @@ Run the tests with `cargo test --workspace`.
   hyphenated keys need brackets (`player["time-played"]`) and the number format
   filter is written `|number_format("%02d")`.
 
+## Opus Quad and XDJ-AZ
+
+**XDJ-AZ.** It works like other players: metadata comes from its dbserver (with
+Device Library Plus ids), the beat finder starts automatically when one appears
+so its on-air channels are tracked from its beat packets, and Player Status
+labels its slots USB 1 and USB 2 (as for the XDJ-XZ).
+
+**Opus Quad.** The Opus Quad has no dbserver, so track information comes from
+*metadata archives*: one `.blm` file per USB stick, summarizing its rekordbox
+export (database, analysis files and artwork). Create them with
+`--create-archive /media/USB --output usb1.blm` or from **Network → Opus Quad
+Metadata Archives…**, and attach each to the slot its USB is in (in that window,
+with `--archive 1=usb1.blm`, or from an expression with
+`attach_metadata_archive(1, "usb1.blm")`). Attached archives are remembered in
+the configuration. When an Opus Quad is found while going online, one of two
+modes is used, shown in the menu bar and Player Status:
+
+* **rekordbox lighting mode** (the default): we pose as rekordbox asking for
+  lighting data. The Opus Quad then sends status for its four decks and, when a
+  track loads, its phrase analysis, which is matched against the archives to
+  identify the track (the ids it reports cannot be used directly). Tracks
+  without phrase analysis cannot be identified. Status packets, beats and tempo
+  mastering cannot be sent in this mode.
+* **Device Library Plus mode**: with the key for Device Library Plus
+  (`exportLibrary.db`, SQLCipher) databases, archives are read from those
+  databases and the ids the Opus Quad reports are looked up directly, so we join
+  as a normal virtual CDJ. As in beat-link, only one USB (slot 1) is supported
+  this way. The key is never built in: enter it in the archives window, or set
+  the `BLT_DATABASE_KEY` environment variable. A key entered in the window is
+  stored in `device-library-plus.key` next to the preferences file (readable
+  only by you on Unix), not in trigger files.
+
+Device Library Plus support needs SQLCipher, which is compiled in (with a
+vendored OpenSSL) by the `beat-link` crate's default `device-library-plus`
+feature.
+
 ## Parity ledger
 
 Status: ✅ ported, ◐ partially ported, ✗ not ported.
@@ -89,7 +127,13 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 | electro `Metronome`/`Snapshot` | `metronome.rs` | ✅ |
 | `CueList`, `BeatGrid`, `WaveformPreview`/`Detail`, `TrackMetadata`, ANLZ song structure | `data.rs` | ✅ (three-band waveform rendering simplified) |
 | `MenuLoader` (browsing player menus) | — | ✗ |
-| `CrateDigger` (NFS + rekordbox `export.pdb`), `OpusProvider`, `VirtualRekordbox` (Opus Quad / XDJ-AZ DLP) | — | ✗ |
+| crate-digger `Database` (DeviceSQL `export.pdb`) | `pdb.rs` | ✅ tracks, artists, albums, genres, labels, keys, colors, artwork |
+| crate-digger `RekordboxAnlz` (`.DAT`/`.EXT`/`.2EX` files) | `data.rs` | ✅ beat grids, cues, waveforms, song structure |
+| crate-digger `Archivist` | `archive.rs` (`create_archive`) | ✅ |
+| `OpusProvider` (metadata archives, PSSI matching, Device Library Plus SQLite) | `archive.rs` | ✅ (media-details broadcasts for archives not ported) |
+| `VirtualRekordbox`, Opus modes of `VirtualCdj` and `CdjStatus` | `virtual_cdj.rs`, `packets.rs` | ✅ rekordbox lighting and Device Library Plus modes |
+| XDJ-AZ support (on-air from beats, USB 2 slot, Beatport streaming slot, beat finder start) | `beat_finder.rs`, `packets.rs`, `lib.rs` | ✅ |
+| `CrateDigger` NFS download of `export.pdb` from players | — | ✗ (metadata comes from dbservers, or archives for the Opus Quad) |
 
 ### Application (`crates/beat-link-trigger`)
 
@@ -100,7 +144,8 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 | `expressions`, `expressions.triggers`, `expressions.show` | `expressions.rs` | ◐ Rhai replaces Clojure; most helpers ported |
 | `editors` | `gui.rs` editor windows | ◐ plain code editor, no syntax highlighting |
 | `carabiner` + beat-carabiner | `carabiner.rs`, `gui.rs` | ◐ all sync modes; the "tempo-if-close" follow mode is not ported (jumps only) |
-| `players` (Player Status) | `gui.rs` | ◐ no artwork image or scrolling detail waveform in the GUI (the overlay serves both) |
+| `players` (Player Status) | `gui.rs` | ◐ no artwork image or scrolling detail waveform in the GUI (the overlay serves both); Opus mode and XDJ-XZ/AZ slot labels included |
+| Opus Quad archive management (`players` slot menus, `track-loader/create-metadata-archive`) | `gui.rs` Opus Quad Metadata Archives, `main.rs` | ✅ plus Device Library Plus key entry |
 | `show`, `show-cues`, `show-util` | `shows.rs`, `gui.rs` | ◐ runtime and an editor for tracks and cues; no graphical cue painting on the waveform |
 | `show-phrases` (phrase triggers) | — | ✗ (song structure data is parsed and available) |
 | `overlay` | `overlay.rs` | ✅ (custom fonts route not ported) |
@@ -116,19 +161,28 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 
 ## How this rewrite was verified
 
-Unit and integration tests (`cargo test --workspace`, 63 tests) cover packet
+Unit and integration tests (`cargo test --workspace`, 74 tests) cover packet
 round-trips, the dbserver message format, beat grids, cue lists, song structure
 unmasking, the metronome, MIDI byte output, OSC, Carabiner's protocol, EDN/`.blt`
 import, `.bls` show import, trigger semantics (Any/Master/specific player
 matching, On-Air/Custom/Always enabling, activation/deactivation, MIDI clock
 start/clock/stop, device loss), show track and cue events, the overlay server and
-templates, and the playlist CSV. Two tests are worth calling out:
+templates, the playlist CSV, `export.pdb` and ANLZ parsing, metadata archive
+creation and attachment (including an encrypted Device Library Plus database),
+and archive management from settings and expressions. Three tests are worth
+calling out:
 
 * `crates/beat-link/tests/loopback.rs` runs the whole protocol stack on the
   loopback interface against a fake CDJ (keep-alives, status packets, and a fake
   dbserver over TCP): it claims a device number, receives status, recognizes the
   tempo master, fetches metadata and a beat grid, and interpolates the playback
   position.
+* `crates/beat-link/tests/opus.rs` does the same against a fake Opus Quad: in
+  rekordbox lighting mode it checks the rekordbox impersonation, the fan-out of
+  the Opus Quad into four decks, recovery from zeroed status flags, PSSI
+  requests and reassembly, and that the matched archive supplies the track's
+  metadata; in Device Library Plus mode it checks that the reported ids are
+  looked up in the encrypted database.
 * `simulator::tests::sample_tracks_load_and_signatures_match_java` computes the
   track signatures of the bundled sample tracks and checks them against the
   signatures the Java `SignatureFinder` stored with them.
@@ -137,5 +191,8 @@ The rewrite was also examined with [REA](https://github.com/morluto/rea)
 (Reverse Engineer Anything); see [`docs/rust-rewrite/rea-evidence.md`](docs/rust-rewrite/rea-evidence.md)
 for what was captured and what it shows.
 
-Not verified here: behavior against real Pioneer/AlphaTheta hardware, real MIDI
-devices, a real Carabiner/Ableton Link session, and macOS/Windows builds.
+Not verified here: behavior against real Pioneer/AlphaTheta hardware (including
+the Opus Quad and XDJ-AZ), real rekordbox exports (the `export.pdb`, ANLZ and
+`exportLibrary.db` fixtures are generated by the tests from the published format
+descriptions and the queries beat-link makes), real MIDI devices, a real
+Carabiner/Ableton Link session, and macOS/Windows builds.

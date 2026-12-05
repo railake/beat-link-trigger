@@ -13,6 +13,7 @@ use beat_link::packets::{TrackSourceSlot, TrackType};
 use beat_link::player_settings::{PlayerSettings, SETTINGS};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +53,47 @@ enum FilePurpose {
     Report,
 }
 
+/// A metadata archive being created in the background.
+struct ArchiveJob {
+    output: PathBuf,
+    done: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    result: Arc<parking_lot::Mutex<Option<Result<(), String>>>>,
+}
+
+impl ArchiveJob {
+    fn start(media: PathBuf, output: PathBuf) -> ArchiveJob {
+        let job = ArchiveJob {
+            output: output.clone(),
+            done: Arc::new(AtomicU64::new(0)),
+            total: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(parking_lot::Mutex::new(None)),
+        };
+        let (done, total, cancel, result) = (job.done.clone(), job.total.clone(), job.cancel.clone(), job.result.clone());
+        std::thread::spawn(move || {
+            let r = beat_link::archive::create_archive(&media, &output, |d, t| {
+                done.store(d, Ordering::Relaxed);
+                total.store(t, Ordering::Relaxed);
+                !cancel.load(Ordering::Relaxed)
+            });
+            *result.lock() = Some(r.map_err(|e| e.to_string()));
+        });
+        job
+    }
+}
+
+/// What the Opus Quad metadata archives window is editing.
+struct ArchivesState {
+    paths: [String; 3],
+    key: String,
+    remember_key: bool,
+    media: String,
+    output: String,
+    job: Option<ArchiveJob>,
+}
+
 struct LoadTrackState {
     target: u8,
     source_player: u8,
@@ -74,6 +116,8 @@ pub struct Gui {
     show_about: bool,
     show_load_track: bool,
     show_load_settings: bool,
+    show_archives: bool,
+    archives: ArchivesState,
     shows_open: Vec<bool>,
     midi_outputs: Vec<String>,
     last_midi_scan: std::time::Instant,
@@ -103,6 +147,8 @@ impl Gui {
     pub fn new(app: Arc<App>) -> Gui {
         let midi_outputs = app.outputs.midi.list_outputs();
         let host = app.settings.read().carabiner.host.clone();
+        let attached = app.settings.read().metadata_archives.clone();
+        let paths = [1u8, 2, 3].map(|slot| attached.get(&slot).map(|p| p.display().to_string()).unwrap_or_default());
         Gui {
             app,
             editors: Vec::new(),
@@ -117,6 +163,15 @@ impl Gui {
             show_about: false,
             show_load_track: false,
             show_load_settings: false,
+            show_archives: false,
+            archives: ArchivesState {
+                paths,
+                key: String::new(),
+                remember_key: true,
+                media: String::new(),
+                output: String::new(),
+                job: None,
+            },
             shows_open: Vec::new(),
             midi_outputs,
             last_midi_scan: std::time::Instant::now(),
@@ -357,6 +412,11 @@ impl Gui {
                         self.show_load_settings = true;
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("Opus Quad Metadata Archives…").on_hover_text("Attach or create the archives of USB media needed to get track metadata from an Opus Quad.").clicked() {
+                        self.show_archives = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("Window", |ui| {
                     ui.checkbox(&mut self.show_status, "Player Status");
@@ -364,6 +424,7 @@ impl Gui {
                     ui.checkbox(&mut self.show_simulator, "Shallow Playback Simulator");
                     ui.checkbox(&mut self.show_overlay, "OBS Overlay Web Server");
                     ui.checkbox(&mut self.show_playlist, "Playlist Writer");
+                    ui.checkbox(&mut self.show_archives, "Opus Quad Metadata Archives");
                     ui.checkbox(&mut self.show_midi, "MIDI Monitor");
                     ui.checkbox(&mut self.show_logs, "Logs");
                     let shows = self.app.shows.read().clone();
@@ -383,10 +444,12 @@ impl Gui {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (text, color) = match self.app.online_state() {
-                        OnlineState::Online => (
-                            format!("Online as {} #{}", self.app.link.virtual_cdj.device_name(), self.app.link.virtual_cdj.device_number()),
-                            Color32::LIGHT_GREEN,
-                        ),
+                        OnlineState::Online => {
+                            let vcdj = &self.app.link.virtual_cdj;
+                            let mode = vcdj.mode();
+                            let suffix = if mode.is_opus() { format!(" · {}", mode.description()) } else { String::new() };
+                            (format!("Online as {} #{}{suffix}", vcdj.device_name(), vcdj.device_number()), Color32::LIGHT_GREEN)
+                        }
                         OnlineState::Connecting => ("Looking for DJ Link devices…".to_string(), Color32::YELLOW),
                         OnlineState::Offline => ("Offline".to_string(), Color32::GRAY),
                     };
@@ -572,6 +635,12 @@ impl Gui {
         let mut open = self.show_status;
         egui::Window::new("Player Status").open(&mut open).default_pos([930.0, 40.0]).default_width(460.0).show(ctx, |ui| {
             let devices = self.app.devices();
+            if let Some(mode) = self.app.compatibility_mode().filter(|m| m.is_opus()) {
+                ui.colored_label(Color32::from_rgb(255, 200, 80), format!("Working with an Opus Quad in {} mode.", mode.description()));
+                if self.app.archives().attached().is_empty() {
+                    ui.label(RichText::new("Attach metadata archives (Network menu) to see track information.").italics());
+                }
+            }
             if devices.is_empty() {
                 ui.label("No players found. Go online, or add players in the Shallow Playback Simulator.");
             }
@@ -629,6 +698,9 @@ impl Gui {
                         let cues = d.track.as_ref().and_then(|t| t.cue_list.clone());
                         Self::paint_preview(ui, &preview, fraction, cues.as_ref(), duration);
                     }
+                    if let Some(source) = d.status.as_ref().and_then(|s| self.app.track_source_description(s)) {
+                        ui.label(RichText::new(format!("Loaded from {source}")).small());
+                    }
                     if let Some(sig) = d.track.as_ref().and_then(|t| t.signature.clone()) {
                         ui.label(RichText::new(format!("Signature {sig}")).small().weak());
                     }
@@ -636,6 +708,148 @@ impl Gui {
             }
         });
         self.show_status = open;
+    }
+
+    // ------------------------------------------------------------------ Opus Quad metadata archives
+
+    fn archives_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_archives;
+        let mut message = None;
+        egui::Window::new("Opus Quad Metadata Archives").open(&mut open).default_width(640.0).min_width(560.0).show(ctx, |ui| {
+            ui.label(
+                "The Opus Quad cannot serve track metadata, so it comes from archives summarizing the rekordbox \
+                 USB media in each of its slots. Create an archive from each USB below, then attach it to the slot \
+                 the USB is inserted in.",
+            );
+            match self.app.compatibility_mode() {
+                Some(mode) => ui.label(format!("Currently online in {} mode.", mode.description())),
+                None => ui.label("Not online."),
+            };
+            ui.separator();
+            let archives = self.app.archives();
+            for slot in 1..=beat_link::archive::OPUS_USB_SLOTS {
+                let i = usize::from(slot - 1);
+                let info = archives.info(slot);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("USB {slot}")).strong());
+                        match &info {
+                            Some(info) => {
+                                let kind = match info.database {
+                                    beat_link::archive::ArchiveDatabase::DeviceSql => "export.pdb",
+                                    beat_link::archive::ArchiveDatabase::DeviceLibraryPlus => "Device Library Plus",
+                                };
+                                ui.label(format!(
+                                    "{}: {} tracks ({kind}, {} identifiable by phrase analysis)",
+                                    info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                                    info.track_count,
+                                    info.pssi_indexed
+                                ))
+                                .on_hover_text(info.path.display().to_string());
+                            }
+                            None => {
+                                ui.label(RichText::new("No metadata archive.").italics());
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.archives.paths[i]).hint_text("path to .blm archive").desired_width(400.0));
+                        if ui.button("Attach").clicked() {
+                            let path = PathBuf::from(self.archives.paths[i].trim());
+                            message = Some(match self.app.attach_archive(slot, &path) {
+                                Ok(info) => format!("Attached {} to USB {slot} ({} tracks)", path.display(), info.track_count),
+                                Err(e) => format!("Unable to attach {}: {e}", path.display()),
+                            });
+                        }
+                        if ui.add_enabled(info.is_some(), egui::Button::new("Remove")).clicked() {
+                            self.app.detach_archive(slot);
+                            message = Some(format!("Removed the metadata archive from USB {slot}"));
+                        }
+                    });
+                });
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Device Library Plus").strong());
+            if !beat_link::MetadataArchives::device_library_plus_supported() {
+                ui.label("This build was made without Device Library Plus (SQLCipher) support.");
+            } else {
+                ui.label(
+                    "With the database key for Device Library Plus (exportLibrary.db) databases, archives are read \
+                     from those databases and the Opus Quad is used without rekordbox lighting mode, starting the \
+                     next time we go online.",
+                );
+                ui.label(if self.app.has_database_key() { "A database key is configured." } else { "No database key is configured." });
+                ui.horizontal(|ui| {
+                    ui.label("Key:");
+                    ui.add(egui::TextEdit::singleline(&mut self.archives.key).password(true).desired_width(260.0));
+                    ui.checkbox(&mut self.archives.remember_key, "Remember");
+                    if ui.add_enabled(!self.archives.key.trim().is_empty(), egui::Button::new("Set Key")).clicked() {
+                        let key = std::mem::take(&mut self.archives.key);
+                        message = Some(match self.app.set_database_key(Some(key), self.archives.remember_key) {
+                            Ok(()) => "Device Library Plus database key set.".to_string(),
+                            Err(e) => format!("Unable to store database key: {e}"),
+                        });
+                    }
+                    if ui.add_enabled(self.app.has_database_key(), egui::Button::new("Forget Key")).clicked() {
+                        message = Some(match self.app.set_database_key(None, true) {
+                            Ok(()) => "Device Library Plus database key forgotten.".to_string(),
+                            Err(e) => format!("Unable to remove stored database key: {e}"),
+                        });
+                    }
+                });
+                if std::env::var(crate::config::DATABASE_KEY_ENV).is_ok() {
+                    ui.label(RichText::new(format!("The {} environment variable supplies a key at startup.", crate::config::DATABASE_KEY_ENV)).small());
+                }
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Create a Metadata Archive").strong());
+            let busy = self.archives.job.is_some();
+            ui.horizontal(|ui| {
+                ui.label("Media:");
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.archives.media).hint_text("mounted USB, or its PIONEER folder").desired_width(380.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Archive:");
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.archives.output).hint_text("where to write the .blm file").desired_width(380.0));
+            });
+            let mut finished = None;
+            if let Some(job) = &self.archives.job {
+                let (done, total) = (job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed));
+                let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+                ui.add(egui::ProgressBar::new(fraction).text(format!("{} of {} KB copied", done / 1024, total / 1024)));
+                if ui.button("Cancel").clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                if let Some(result) = job.result.lock().take() {
+                    finished = Some((job.output.clone(), result));
+                }
+            } else if ui.add_enabled(!self.archives.media.trim().is_empty() && !self.archives.output.trim().is_empty(), egui::Button::new("Create Archive")).clicked() {
+                let mut output = PathBuf::from(self.archives.output.trim());
+                if output.extension().is_none() {
+                    output.set_extension(beat_link::archive::ARCHIVE_EXTENSION);
+                }
+                self.archives.job = Some(ArchiveJob::start(PathBuf::from(self.archives.media.trim()), output));
+            }
+            if let Some((output, result)) = finished {
+                self.archives.job = None;
+                message = Some(match result {
+                    Ok(()) => {
+                        if let Some(empty) = self.archives.paths.iter_mut().find(|p| p.trim().is_empty()) {
+                            *empty = output.display().to_string();
+                        }
+                        format!("Created metadata archive {}", output.display())
+                    }
+                    Err(e) => format!("Unable to create metadata archive: {e}"),
+                });
+            }
+        });
+        if let Some(m) = message {
+            self.notify(m);
+        }
+        self.show_archives = open;
     }
 
     // ------------------------------------------------------------------ carabiner
@@ -1199,7 +1413,8 @@ State: locals[\"key\"] and globals[\"key\"] (also .get, .set, .increment, .remov
 Functions: midi_note_on(out, note, vel, ch), midi_note_off(out, note, ch), midi_cc(out, cc, value, ch), \
 midi_send(out, [bytes]), midi_outputs(), osc_send(host, port, address, args), udp_send(host, port, text), \
 tcp_send(host, port, text), send_sync_mode(player, bool), appoint_tempo_master(player), fader_start([start], [stop]), \
-send_on_air([channels]), set_link_tempo(bpm), playback_time(player), now_ms(), sleep_ms(ms), format_time(ms), \
+send_on_air([channels]), set_link_tempo(bpm), playback_time(player), attach_metadata_archive(slot, path), \
+detach_metadata_archive(slot), now_ms(), sleep_ms(ms), format_time(ms), \
 log_info/log_warn/log_error/log_debug(text), print(text). Set globals[\"use_fixed_sync_bpm\"] to override sync tempo.";
 
 impl eframe::App for Gui {
@@ -1239,6 +1454,12 @@ impl eframe::App for Gui {
         }
         if self.show_load_settings {
             self.load_settings_window(ctx);
+        }
+        if self.archives.job.is_some() {
+            self.show_archives = true; // Keep showing progress until the archive is done.
+        }
+        if self.show_archives {
+            self.archives_window(ctx);
         }
         if self.show_logs {
             self.logs_window(ctx);

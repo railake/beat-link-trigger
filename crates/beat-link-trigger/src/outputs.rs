@@ -14,6 +14,8 @@ pub enum PlayerCommand {
     FaderStart(BTreeSet<u8>, BTreeSet<u8>),
     OnAir(BTreeSet<u8>),
     LinkTempo(f64),
+    /// Attach a metadata archive to an Opus Quad USB slot (or remove it with `None`).
+    MetadataArchive(u8, Option<std::path::PathBuf>),
 }
 
 type CommandHandler = Box<dyn Fn(PlayerCommand) -> Result<(), String> + Send + Sync>;

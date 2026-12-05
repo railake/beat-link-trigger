@@ -321,6 +321,9 @@ pub struct Settings {
     pub playlist: PlaylistConfig,
     /// Show files to open at startup.
     pub shows: Vec<PathBuf>,
+    /// Metadata archives to attach to Opus Quad USB slots (1-3) at startup.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata_archives: BTreeMap<u8, PathBuf>,
 }
 
 impl Default for Settings {
@@ -336,6 +339,7 @@ impl Default for Settings {
             overlay: OverlayConfig::default(),
             playlist: PlaylistConfig::default(),
             shows: Vec::new(),
+            metadata_archives: BTreeMap::new(),
         }
     }
 }
@@ -378,6 +382,50 @@ pub fn default_preferences_path() -> PathBuf {
     app_dirs()
         .map(|d| d.config_dir().join("preferences.bltj"))
         .unwrap_or_else(|| PathBuf::from("beat-link-trigger-preferences.bltj"))
+}
+
+/// Environment variable that supplies the Device Library Plus database key, taking
+/// precedence over the stored one.
+pub const DATABASE_KEY_ENV: &str = "BLT_DATABASE_KEY";
+
+/// Where the Device Library Plus database key is stored. It is kept out of the
+/// settings file so that it is not shared along with trigger configurations.
+pub fn database_key_path() -> PathBuf {
+    default_preferences_path().with_file_name("device-library-plus.key")
+}
+
+/// The Device Library Plus database key from the environment or the key file, if any.
+pub fn load_database_key() -> Option<String> {
+    std::env::var(DATABASE_KEY_ENV)
+        .ok()
+        .or_else(|| fs::read_to_string(database_key_path()).ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+/// Store (or with `None`, forget) the Device Library Plus database key.
+pub fn store_database_key(key: Option<&str>) -> io::Result<()> {
+    let path = database_key_path();
+    match key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write;
+            options.open(&path)?.write_all(key.as_bytes())
+        }
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
 }
 
 #[cfg(test)]

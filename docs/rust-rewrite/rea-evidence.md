@@ -74,6 +74,32 @@ crate and, among others, `rhai 1.27.0` (expressions), `eframe 0.31.1` (GUI),
 `midir 0.10.4` (MIDI), `rosc 0.10.1` (OSC), `minijinja 2.24.0` (overlay templates)
 and `tiny_http 0.12.0` (overlay server). No JVM or Clojure component is present.
 
+## 5. Opus Quad rekordbox lighting mode on the wire (`opus-lighting-loopback.pcapng`, `opus-pcap-summary.json`, `opus-packets.json`)
+
+The Opus Quad test (`crates/beat-link/tests/opus.rs`,
+`rekordbox_lighting_mode_matches_tracks_by_phrase_analysis`) was run while
+`dumpcap` recorded UDP ports 48000-48002 on the loopback interface. The fake Opus
+Quad is at 127.0.0.3, and the test sets the broadcast address to 127.0.0.4 so
+our broadcasts can be observed. `rea inspect-pcap-capture` summarized 18 packets
+and `rea inspect-packet-capture` extracted their payloads:
+
+| Count | From | To (port role) | Bytes | Type | Meaning |
+| ---: | --- | --- | ---: | --- | --- |
+| 2 | Rust, named `rekordbox`, device 0x17 | broadcast (announcement) | 54 | 0x06 | rekordbox keep-alive |
+| 2 | Rust | broadcast (update) | 296 | 0x11 | rekordbox lighting request |
+| 1 | Rust | Opus Quad (update) | 44 | 0x55 | phrase analysis (PSSI) request |
+| 6 | Opus Quad | Rust (announcement) | 54 | 0x06 | `OPUS-QUAD` keep-alive |
+| 4 | Opus Quad | Rust (update) | 512 | 0x0a | deck status (raw deck number 9) |
+| 3 | Opus Quad | Rust (update) | 92, 92, 83 | 0x56 | PSSI, in three fragments |
+
+The first 0x30 bytes of the three packets the Rust side sends match beat-link's
+`VirtualRekordbox` byte templates, including its MAC and IP address being
+written into the lighting request at offsets 0x26 and 0x2c (over part of the
+"macbook pro" name, as Java does). No device-number claim packets are sent,
+because rekordbox does not claim a number. The test itself checks the result:
+the reassembled PSSI identifies track 3 in the archive attached to USB 2, and the
+archive supplies its metadata, beat grid and phrase analysis.
+
 ## Reproducing
 
 ```bash
@@ -90,6 +116,21 @@ rea inspect-rust-binary target/release/beat-link-trigger --format json
 
 ```bash
 rea capture-process docs/rust-rewrite/evidence/scenario-convert.json --format json
+```
+
+For the Opus Quad capture, record the loopback interface while the test runs, then
+inspect it (repeat `--fields` for each field):
+
+```bash
+dumpcap -i lo -f "udp portrange 48000-48002" -w opus-lighting.pcapng
+```
+
+```bash
+cargo test -p beat-link --test opus rekordbox_lighting
+```
+
+```bash
+rea inspect-packet-capture opus-lighting.pcapng --fields ip.src --fields ip.dst --fields udp.dstport --fields udp.payload --display_filter udp --all_matches --format json
 ```
 
 The scenario files hold absolute paths from the capture machine; edit the
