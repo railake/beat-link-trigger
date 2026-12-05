@@ -1526,7 +1526,7 @@ mod persistence_tests {
     fn window_positions_survive_saving_memory() {
         let ctx = egui::Context::default();
         run_frame(&ctx, Some(egui::pos2(612.0, 345.0)));
-        let saved = ctx.memory(|m| ron::to_string(m)).unwrap();
+        let saved = ctx.memory(ron::to_string).unwrap();
 
         let restored = egui::Context::default();
         restored.memory_mut(|m| *m = ron::from_str(&saved).unwrap());
