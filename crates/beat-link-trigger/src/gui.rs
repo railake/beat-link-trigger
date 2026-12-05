@@ -118,6 +118,7 @@ pub struct Gui {
     show_load_settings: bool,
     show_archives: bool,
     show_ignored: bool,
+    ignored_text: Option<String>,
     archives: ArchivesState,
     shows_open: Vec<bool>,
     midi_outputs: Vec<String>,
@@ -166,6 +167,7 @@ impl Gui {
             show_load_settings: false,
             show_archives: false,
             show_ignored: false,
+            ignored_text: None,
             archives: ArchivesState {
                 paths,
                 key: String::new(),
@@ -1086,9 +1088,10 @@ impl Gui {
         egui::Window::new("Ignored Devices").open(&mut open).show(ctx, |ui| {
             ui.label("Packets from devices announcing these names are ignored, one name per line.");
             ui.label("We don't test alongside other software such as ShowKontrol; using both at once is not recommended.");
-            let mut text = self.app.settings.read().ignored_device_names.join("\n");
-            if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(4).hint_text("TCS-SHOWKONTROL")).changed() {
-                self.app.settings.write().ignored_device_names = text.lines().map(str::to_string).collect();
+            // Keep our own text while editing, so blank lines being typed survive.
+            let text = self.ignored_text.get_or_insert_with(|| self.app.settings.read().ignored_device_names.join("\n"));
+            if ui.add(egui::TextEdit::multiline(text).desired_rows(4).hint_text("TCS-SHOWKONTROL")).changed() {
+                self.app.settings.write().ignored_device_names = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
                 self.app.sync_ignored_device_names();
             }
             let active = self.app.ignored_device_names();
@@ -1097,6 +1100,9 @@ impl Gui {
             }
         });
         self.show_ignored = open;
+        if !open {
+            self.ignored_text = None; // Reload from settings next time.
+        }
     }
 
     fn playlist_window(&mut self, ctx: &egui::Context) {
@@ -1106,7 +1112,9 @@ impl Gui {
             let mut file = cfg.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             ui.horizontal(|ui| {
                 ui.label("CSV file:");
-                if ui.text_edit_singleline(&mut file).changed() {
+                // The file can't change while writing, or each keystroke would open a new file.
+                let edit = ui.add_enabled(!cfg.enabled, egui::TextEdit::singleline(&mut file));
+                if edit.on_disabled_hover_text("Turn off Writing to choose a different file.").changed() {
                     cfg.file = if file.trim().is_empty() { None } else { Some(PathBuf::from(file.trim())) };
                 }
             });

@@ -631,8 +631,18 @@ impl App {
                     }
                 }
                 (true, true) => {
-                    // Option changes take effect on the running writer.
-                    if let Some(w) = playlist.as_ref() {
+                    let file = settings.playlist.file.as_ref().unwrap();
+                    if playlist.as_ref().is_some_and(|w| w.requested() != file.as_path()) {
+                        // Settings loaded with a different file: switch to it.
+                        if let Some(w) = playlist.take() {
+                            w.close();
+                        }
+                        match PlaylistWriter::open(file, settings.playlist.append, settings.playlist.options()) {
+                            Ok(w) => *playlist = Some(w),
+                            Err(e) => log::error!("Unable to open playlist file: {e}"),
+                        }
+                    } else if let Some(w) = playlist.as_ref() {
+                        // Option changes take effect on the running writer.
                         w.set_options(settings.playlist.options());
                     }
                 }
