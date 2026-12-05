@@ -867,6 +867,7 @@ impl Gui {
         egui::Window::new("Carabiner Connection").open(&mut open).show(ctx, |ui| {
             let state = self.app.carabiner.state();
             let mut cfg = self.app.settings.read().carabiner.clone();
+            let orig = cfg.clone();
             ui.horizontal(|ui| {
                 ui.label("Host:");
                 ui.text_edit_singleline(&mut self.carabiner_host);
@@ -919,7 +920,15 @@ impl Gui {
                     }
                 }
             }
-            Self::follow_mode_ui(ui, &mut cfg.follow);
+            // Start from the live follow settings, which expressions may have
+            // changed, and save only the fields the user actually edited.
+            let live_follow = self.app.carabiner.follow_config();
+            if let Some(follow) = Self::follow_mode_ui(ui, &live_follow) {
+                match self.app.carabiner.set_follow_config(follow.clone()) {
+                    Ok(()) => self.app.settings.write().carabiner.follow = follow,
+                    Err(e) => self.notify(e),
+                }
+            }
             if let Some(delta) = self.app.carabiner.tempo_adjustment() {
                 ui.label(format!("Nudging Link tempo by {delta:+.3} BPM"));
             }
@@ -930,68 +939,115 @@ impl Gui {
                 state.link_peers,
                 state.target_bpm.map(|t| format!("{t:.2}")).unwrap_or_else(|| "none".into())
             ));
-            if cfg != self.app.settings.read().carabiner {
-                self.app.carabiner.configure(&cfg);
-                self.app.settings.write().carabiner = cfg;
+            if cfg != orig {
+                // Copy only the connection fields onto the current settings, so
+                // follow-mode changes made elsewhere this frame are kept.
+                let updated = {
+                    let mut settings = self.app.settings.write();
+                    let c = &mut settings.carabiner;
+                    c.host = cfg.host;
+                    c.port = cfg.port;
+                    c.latency_ms = cfg.latency_ms;
+                    c.bars = cfg.bars;
+                    c.sync_mode = cfg.sync_mode;
+                    c.clone()
+                };
+                self.app.carabiner.configure(&updated);
             }
         });
         self.show_carabiner = open;
     }
 
     /// Controls for how the Link timeline follows the CDJs (the Rust version of
-    /// the Ableton Sync Config show). Invalid combinations are not applied.
-    fn follow_mode_ui(ui: &mut egui::Ui, follow: &mut crate::follow::FollowConfig) {
+    /// the Ableton Sync Config show). Returns a new configuration only when the
+    /// user changed something and the result is valid. Widgets only write values
+    /// they were edited to, so stored values outside a slider's range survive.
+    fn follow_mode_ui(ui: &mut egui::Ui, follow: &crate::follow::FollowConfig) -> Option<crate::follow::FollowConfig> {
         use crate::follow::FollowMode;
+        let mut result = None;
         egui::CollapsingHeader::new(format!("Follow mode: {}", follow.mode.label())).id_salt("follow-mode").show(ui, |ui| {
             let mut edit = follow.clone();
+            let mut changed = false;
             ui.horizontal(|ui| {
                 for m in FollowMode::ALL {
                     if ui.radio(edit.mode == m, m.label()).clicked() && edit.mode != m {
                         edit = edit.for_mode(m);
+                        changed = true;
                     }
                 }
             });
             let mut threshold = edit.jump_beat_threshold() * 100.0;
             ui.horizontal(|ui| {
                 ui.label("Jump beat threshold (%):");
-                ui.add(egui::DragValue::new(&mut threshold).range(1.0..=49.0).speed(0.1));
+                if ui.add(egui::DragValue::new(&mut threshold).range(0.1..=49.9).speed(0.1)).changed() {
+                    if let Ok(e) = edit.with_params(&[("jump-beat-threshold".into(), threshold / 100.0)]) {
+                        edit = e;
+                        changed = true;
+                    }
+                }
             });
-            edit = edit.with_params(&[("jump-beat-threshold".into(), threshold / 100.0)]).unwrap_or(edit);
+            let mut ramp_edited = false;
             ui.add_enabled_ui(edit.mode == FollowMode::TempoIfClose, |ui| {
                 egui::Grid::new("follow-params").num_columns(2).show(ui, |ui| {
                     ui.label("Tempo ms threshold:");
-                    ui.add(egui::DragValue::new(&mut edit.tempo_ms_threshold).range(1.0..=100.0));
+                    let mut v = edit.tempo_ms_threshold;
+                    if ui.add(egui::DragValue::new(&mut v).range(0.1..=f64::MAX)).changed() {
+                        edit.tempo_ms_threshold = v;
+                        changed = true;
+                    }
                     ui.end_row();
                     ui.label("Rolling beats:");
-                    ui.add(egui::DragValue::new(&mut edit.rolling_beats).range(3..=9));
+                    let mut v = edit.rolling_beats;
+                    if ui.add(egui::DragValue::new(&mut v).range(1..=usize::MAX)).changed() {
+                        edit.rolling_beats = v;
+                        changed = true;
+                    }
                     ui.end_row();
                     ui.label("Tempo change limit (%):");
                     let mut limit = edit.tempo_change_limit * 100.0;
-                    if ui.add(egui::DragValue::new(&mut limit).range(1.0..=100.0).speed(0.1)).changed() {
+                    if ui.add(egui::DragValue::new(&mut limit).range(0.01..=f64::MAX).speed(0.1)).changed() {
                         edit.tempo_change_limit = limit / 100.0;
+                        changed = true;
                     }
                     ui.end_row();
                     ui.label("Convergence ms:");
-                    ui.add(egui::DragValue::new(&mut edit.convergence_ms).range(200.0..=20000.0).speed(10.0));
+                    let mut v = edit.convergence_ms;
+                    if ui.add(egui::DragValue::new(&mut v).range(200.0..=f64::MAX).speed(10.0)).changed() {
+                        edit.convergence_ms = v;
+                        changed = true;
+                        ramp_edited = true;
+                    }
                     ui.end_row();
                     ui.label("Ramp ms (0 for none):");
-                    ui.add(egui::DragValue::new(&mut edit.ramp_ms).range(0.0..=(edit.convergence_ms / 2.0).floor()).speed(10.0));
+                    let mut v = edit.ramp_ms;
+                    if ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::MAX).speed(10.0)).changed() {
+                        edit.ramp_ms = v;
+                        changed = true;
+                        ramp_edited = true;
+                    }
                     ui.end_row();
-                    ui.checkbox(&mut edit.debug_beats, "Debug beats");
+                    if ui.checkbox(&mut edit.debug_beats, "Debug beats").changed() {
+                        changed = true;
+                    }
                     ui.end_row();
                 });
             });
-            edit.ramp_ms = edit.ramp_ms.min((edit.convergence_ms / 2.0).floor());
-            if edit.ramp_ms > 0.0 && edit.ramp_ms < 100.0 {
-                edit.ramp_ms = 100.0;
+            if ramp_edited {
+                // Keep the ramp legal while the user drags either value.
+                edit.ramp_ms = edit.ramp_ms.min((edit.convergence_ms / 2.0).floor());
+                if edit.ramp_ms > 0.0 && edit.ramp_ms < 100.0 {
+                    edit.ramp_ms = 100.0_f64.min((edit.convergence_ms / 2.0).floor());
+                }
             }
             match edit.validate() {
-                Ok(()) => *follow = edit,
+                Ok(()) if changed => result = Some(edit),
+                Ok(()) => {}
                 Err(e) => {
                     ui.colored_label(Color32::LIGHT_RED, e);
                 }
             }
         });
+        result
     }
 
     // ------------------------------------------------------------------ simulator
