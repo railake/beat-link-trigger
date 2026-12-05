@@ -136,6 +136,11 @@ impl PlaylistWriter {
         self.file.lock().clone()
     }
 
+    /// The file name asked for (split files add a timestamp to it).
+    pub fn requested(&self) -> &Path {
+        &self.requested
+    }
+
     /// Change the options of a running writer.
     pub fn set_options(&self, options: PlaylistOptions) {
         *self.options.lock() = options;
