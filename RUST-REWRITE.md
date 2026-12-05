@@ -69,6 +69,28 @@ Run the tests with `cargo test --workspace`.
   hyphenated keys need brackets (`player["time-played"]`) and the number format
   filter is written `|number_format("%02d")`.
 
+## Ableton Link follow modes
+
+As in beat-carabiner 8.1, the Link timeline can follow the CDJs in two ways.
+**Jump Only** (the default) jumps the Link timeline whenever a beat is more than
+1.66% of a beat off. **Tempo if Close** only jumps for large divergences (40% of
+a beat by default); smaller ones, judged by the median of the last few beats so
+network jitter is ignored, are corrected by briefly nudging the Link tempo (by
+at most 2%), eased in and out. Choose and tune the mode under **Follow mode** in
+the Carabiner Connection window (it replaces the Java version's Ableton Sync
+Config show, and is saved with the settings), or from an expression:
+
+```rhai
+set_follow_mode("tempo-if-close");                            // defaults
+set_follow_mode("tempo-if-close", #{convergence_ms: 3000});   // with parameters
+adjust_follow_parameters(#{rolling_beats: 7});                // keep the nudge in progress
+let m = get_follow_mode();                                    // m.mode, m.rolling_beats, ...
+```
+
+Parameter names are beat-carabiner's with underscores: `jump_beat_threshold`,
+`tempo_ms_threshold`, `rolling_beats`, `convergence_ms`, `ramp_ms` (0 for no
+ramp), `tempo_change_limit`, and `debug_beats` to log every beat's offsets.
+
 ## Opus Quad and XDJ-AZ
 
 **XDJ-AZ.** It works like other players: metadata comes from its dbserver (with
@@ -143,7 +165,7 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 | `triggers` (matching, enabled filters, activation, MIDI clock, Link, auto-reconnect) | `triggers.rs`, `app.rs`, `gui.rs` | ✅ |
 | `expressions`, `expressions.triggers`, `expressions.show` | `expressions.rs` | ◐ Rhai replaces Clojure; most helpers ported |
 | `editors` | `gui.rs` editor windows | ◐ plain code editor, no syntax highlighting |
-| `carabiner` + beat-carabiner | `carabiner.rs`, `gui.rs` | ◐ all sync modes; the "tempo-if-close" follow mode is not ported (jumps only) |
+| `carabiner` + beat-carabiner | `carabiner.rs`, `follow.rs`, `gui.rs` | ✅ all sync modes, and both follow modes (Jump Only and Tempo if Close tempo nudging) |
 | `players` (Player Status) | `gui.rs` | ◐ no artwork image or scrolling detail waveform in the GUI (the overlay serves both); Opus mode and XDJ-XZ/AZ slot labels included |
 | Opus Quad archive management (`players` slot menus, `track-loader/create-metadata-archive`) | `gui.rs` Opus Quad Metadata Archives, `main.rs` | ✅ plus Device Library Plus key entry |
 | `show`, `show-cues`, `show-util` | `shows.rs`, `gui.rs` | ◐ runtime and an editor for tracks and cues; no graphical cue painting on the waveform |

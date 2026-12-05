@@ -257,11 +257,20 @@ pub struct CarabinerConfig {
     pub latency_ms: i64,
     pub sync_mode: SyncMode,
     pub bars: bool,
+    /// How the Link timeline follows the CDJs (Jump Only or Tempo if Close).
+    pub follow: crate::follow::FollowConfig,
 }
 
 impl Default for CarabinerConfig {
     fn default() -> Self {
-        CarabinerConfig { host: "127.0.0.1".into(), port: 17000, latency_ms: 1, sync_mode: SyncMode::Off, bars: false }
+        CarabinerConfig {
+            host: "127.0.0.1".into(),
+            port: 17000,
+            latency_ms: 1,
+            sync_mode: SyncMode::Off,
+            bars: false,
+            follow: crate::follow::FollowConfig::default(),
+        }
     }
 }
 

@@ -515,6 +515,50 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
     engine.register_fn("detach_metadata_archive", move |slot: i64| -> Result<(), Box<EvalAltResult>> {
         o.player_command(crate::outputs::PlayerCommand::MetadataArchive(to_u8(slot, "slot")?, None)).map_err(|e| e.into())
     });
+    // Link follow modes (beat-carabiner's set-follow-mode, adjust-follow-parameters, get-follow-mode).
+    fn follow_params(params: rhai::Map) -> Result<Vec<(String, f64)>, Box<EvalAltResult>> {
+        params
+            .into_iter()
+            .map(|(k, v)| {
+                let n = if let Ok(f) = v.as_float() {
+                    f
+                } else if let Ok(i) = v.as_int() {
+                    i as f64
+                } else if let Ok(b) = v.as_bool() {
+                    if b { 1.0 } else { 0.0 }
+                } else {
+                    return Err(format!("Follow parameter {k} must be a number").into());
+                };
+                Ok((k.to_string(), n))
+            })
+            .collect()
+    }
+    fn follow_mode(name: &str) -> Result<crate::follow::FollowMode, Box<EvalAltResult>> {
+        crate::follow::FollowMode::from_key(name).ok_or_else(|| format!("Follow mode must be \"jump-only\" or \"tempo-if-close\", not {name:?}").into())
+    }
+    let o = outputs.clone();
+    engine.register_fn("set_follow_mode", move |mode: &str| -> Result<(), Box<EvalAltResult>> {
+        o.player_command(crate::outputs::PlayerCommand::FollowMode(Some(follow_mode(mode)?), Vec::new())).map_err(|e| e.into())
+    });
+    let o = outputs.clone();
+    engine.register_fn("set_follow_mode", move |mode: &str, params: rhai::Map| -> Result<(), Box<EvalAltResult>> {
+        o.player_command(crate::outputs::PlayerCommand::FollowMode(Some(follow_mode(mode)?), follow_params(params)?)).map_err(|e| e.into())
+    });
+    let o = outputs.clone();
+    engine.register_fn("adjust_follow_parameters", move |params: rhai::Map| -> Result<(), Box<EvalAltResult>> {
+        o.player_command(crate::outputs::PlayerCommand::FollowMode(None, follow_params(params)?)).map_err(|e| e.into())
+    });
+    let o = outputs.clone();
+    engine.register_fn("get_follow_mode", move || -> rhai::Map {
+        let c = o.query_follow();
+        let mut m = rhai::Map::new();
+        m.insert("mode".into(), Dynamic::from(c.mode.key().to_string()));
+        for (k, v) in c.params() {
+            m.insert(k.replace('-', "_").into(), Dynamic::from_float(v));
+        }
+        m.insert("debug_beats".into(), Dynamic::from_bool(c.debug_beats));
+        m
+    });
     let o = outputs.clone();
     engine.register_fn("playback_time", move |player: i64| -> Dynamic {
         o.query_time(player as u8).map(Dynamic::from).unwrap_or(Dynamic::UNIT)

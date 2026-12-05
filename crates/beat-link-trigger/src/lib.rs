@@ -7,6 +7,7 @@ pub mod app;
 pub mod carabiner;
 pub mod config;
 pub mod expressions;
+pub mod follow;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod legacy;

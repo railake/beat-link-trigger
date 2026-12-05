@@ -911,6 +911,10 @@ impl Gui {
                     }
                 }
             }
+            Self::follow_mode_ui(ui, &mut cfg.follow);
+            if let Some(delta) = self.app.carabiner.tempo_adjustment() {
+                ui.label(format!("Nudging Link tempo by {delta:+.3} BPM"));
+            }
             ui.separator();
             ui.label(format!(
                 "Link tempo: {:.2} BPM   Peers: {}   Target: {}",
@@ -924,6 +928,62 @@ impl Gui {
             }
         });
         self.show_carabiner = open;
+    }
+
+    /// Controls for how the Link timeline follows the CDJs (the Rust version of
+    /// the Ableton Sync Config show). Invalid combinations are not applied.
+    fn follow_mode_ui(ui: &mut egui::Ui, follow: &mut crate::follow::FollowConfig) {
+        use crate::follow::FollowMode;
+        egui::CollapsingHeader::new(format!("Follow mode: {}", follow.mode.label())).id_salt("follow-mode").show(ui, |ui| {
+            let mut edit = follow.clone();
+            ui.horizontal(|ui| {
+                for m in FollowMode::ALL {
+                    if ui.radio(edit.mode == m, m.label()).clicked() && edit.mode != m {
+                        edit = edit.for_mode(m);
+                    }
+                }
+            });
+            let mut threshold = edit.jump_beat_threshold() * 100.0;
+            ui.horizontal(|ui| {
+                ui.label("Jump beat threshold (%):");
+                ui.add(egui::DragValue::new(&mut threshold).range(1.0..=49.0).speed(0.1));
+            });
+            edit = edit.with_params(&[("jump-beat-threshold".into(), threshold / 100.0)]).unwrap_or(edit);
+            ui.add_enabled_ui(edit.mode == FollowMode::TempoIfClose, |ui| {
+                egui::Grid::new("follow-params").num_columns(2).show(ui, |ui| {
+                    ui.label("Tempo ms threshold:");
+                    ui.add(egui::DragValue::new(&mut edit.tempo_ms_threshold).range(1.0..=100.0));
+                    ui.end_row();
+                    ui.label("Rolling beats:");
+                    ui.add(egui::DragValue::new(&mut edit.rolling_beats).range(3..=9));
+                    ui.end_row();
+                    ui.label("Tempo change limit (%):");
+                    let mut limit = edit.tempo_change_limit * 100.0;
+                    if ui.add(egui::DragValue::new(&mut limit).range(1.0..=100.0).speed(0.1)).changed() {
+                        edit.tempo_change_limit = limit / 100.0;
+                    }
+                    ui.end_row();
+                    ui.label("Convergence ms:");
+                    ui.add(egui::DragValue::new(&mut edit.convergence_ms).range(200.0..=20000.0).speed(10.0));
+                    ui.end_row();
+                    ui.label("Ramp ms (0 for none):");
+                    ui.add(egui::DragValue::new(&mut edit.ramp_ms).range(0.0..=(edit.convergence_ms / 2.0).floor()).speed(10.0));
+                    ui.end_row();
+                    ui.checkbox(&mut edit.debug_beats, "Debug beats");
+                    ui.end_row();
+                });
+            });
+            edit.ramp_ms = edit.ramp_ms.min((edit.convergence_ms / 2.0).floor());
+            if edit.ramp_ms > 0.0 && edit.ramp_ms < 100.0 {
+                edit.ramp_ms = 100.0;
+            }
+            match edit.validate() {
+                Ok(()) => *follow = edit,
+                Err(e) => {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------------ simulator
@@ -1413,7 +1473,8 @@ State: locals[\"key\"] and globals[\"key\"] (also .get, .set, .increment, .remov
 Functions: midi_note_on(out, note, vel, ch), midi_note_off(out, note, ch), midi_cc(out, cc, value, ch), \
 midi_send(out, [bytes]), midi_outputs(), osc_send(host, port, address, args), udp_send(host, port, text), \
 tcp_send(host, port, text), send_sync_mode(player, bool), appoint_tempo_master(player), fader_start([start], [stop]), \
-send_on_air([channels]), set_link_tempo(bpm), playback_time(player), attach_metadata_archive(slot, path), \
+send_on_air([channels]), set_link_tempo(bpm), set_follow_mode(\"tempo-if-close\", #{convergence_ms: 3000}), \
+adjust_follow_parameters(#{rolling_beats: 7}), get_follow_mode(), playback_time(player), attach_metadata_archive(slot, path), \
 detach_metadata_archive(slot), now_ms(), sleep_ms(ms), format_time(ms), \
 log_info/log_warn/log_error/log_debug(text), print(text). Set globals[\"use_fixed_sync_bpm\"] to override sync tempo.";
 
