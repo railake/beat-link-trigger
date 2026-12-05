@@ -275,7 +275,11 @@ impl App {
                     Some(m) => current.for_mode(m),
                     None => current,
                 };
-                self.carabiner.set_follow_config(base.with_params(&params)?)
+                let config = base.with_params(&params)?;
+                self.carabiner.set_follow_config(config.clone())?;
+                // Keep the settings (and so the Carabiner window and saved file) in step.
+                self.settings.write().carabiner.follow = config;
+                Ok(())
             }
             PlayerCommand::IgnoreDeviceName(name, ignore) => {
                 if ignore {
@@ -797,6 +801,7 @@ mod tests {
         e.eval::<()>("adjust_follow_parameters(#{rolling_beats: 7, convergence_ms: 3000})").unwrap();
         let c = app.carabiner.follow_config();
         assert_eq!((c.rolling_beats, c.convergence_ms), (7, 3000.0));
+        assert_eq!(app.current_settings().carabiner.follow, c, "expression changes are saved too");
         assert_eq!(e.eval::<String>("get_follow_mode().mode").unwrap(), "tempo-if-close");
         assert_eq!(e.eval::<f64>("get_follow_mode().jump_beat_threshold").unwrap(), 0.4);
 

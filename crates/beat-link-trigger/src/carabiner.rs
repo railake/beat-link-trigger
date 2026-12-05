@@ -188,30 +188,36 @@ impl Carabiner {
     /// replaced.
     fn run_adjustment(&self, id: u64) {
         let w = self.me.clone();
-        let spawned = thread::Builder::new().name(format!("Link tempo adjustment {id}")).spawn(move || loop {
-            thread::sleep(crate::follow::ADJUSTMENT_TICK);
-            let Some(c) = w.upgrade() else { break };
-            let now = std::time::Instant::now();
-            let (finished, ramping) = {
-                let mut follow = c.follow.lock();
-                match follow.adjustment.as_mut() {
-                    Some(a) if a.id == id => {
-                        if a.finished(now) {
-                            (true, false)
-                        } else {
-                            a.tick(now);
-                            (false, a.ramping(now))
+        let spawned = thread::Builder::new().name(format!("Link tempo adjustment {id}")).spawn(move || {
+            let mut sent_delta: Option<f64> = None;
+            loop {
+                thread::sleep(crate::follow::ADJUSTMENT_TICK);
+                let Some(c) = w.upgrade() else { break };
+                let now = std::time::Instant::now();
+                let (finished, ramping, delta) = {
+                    let mut follow = c.follow.lock();
+                    match follow.adjustment.as_mut() {
+                        Some(a) if a.id == id => {
+                            if a.finished(now) {
+                                (true, false, 0.0)
+                            } else {
+                                a.tick(now);
+                                (false, a.ramping(now), a.tempo_delta)
+                            }
                         }
+                        _ => break, // Replaced or canceled.
                     }
-                    _ => break, // Replaced or canceled.
+                };
+                if finished {
+                    c.cancel_adjustment(Some(id));
+                    break;
                 }
-            };
-            if finished {
-                c.cancel_adjustment(Some(id));
-                break;
-            }
-            if ramping {
-                c.check_link_tempo();
+                // Send while ramping, and whenever the delta changes otherwise (with no
+                // ramp, it jumps straight to its full value and must still be sent once).
+                if ramping || sent_delta.map_or(true, |d| (d - delta).abs() > BPM_TOLERANCE) {
+                    sent_delta = Some(delta);
+                    c.check_link_tempo();
+                }
             }
         });
         if let Err(e) = spawned {
@@ -687,6 +693,15 @@ mod tests {
 
     #[test]
     fn tempo_if_close_nudges_link_tempo_then_restores_it() {
+        nudge_and_restore(100.0);
+    }
+
+    #[test]
+    fn tempo_if_close_nudges_without_ramps() {
+        nudge_and_restore(0.0);
+    }
+
+    fn nudge_and_restore(ramp_ms: f64) {
         let link = beat_link::ProDjLink::new(NetworkConfig::default());
         let carabiner = Carabiner::new(link.virtual_cdj.clone(), &link.beat_finder);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -717,7 +732,7 @@ mod tests {
         }
         // Pretend we are following a CDJ at 120 BPM (as lock_tempo would in Passive mode).
         carabiner.inner.lock().state.target_bpm = Some(120.0);
-        let follow = FollowConfig { mode: crate::follow::FollowMode::TempoIfClose, rolling_beats: 3, convergence_ms: 400.0, ramp_ms: 100.0, ..Default::default() };
+        let follow = FollowConfig { mode: crate::follow::FollowMode::TempoIfClose, rolling_beats: 3, convergence_ms: 400.0, ramp_ms, ..Default::default() };
         carabiner.set_follow_config(follow).unwrap();
 
         // Link is 0.04 beats (20 ms) ahead on three beats: a nudge, not a jump.
