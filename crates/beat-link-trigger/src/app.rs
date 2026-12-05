@@ -633,13 +633,15 @@ impl App {
                 (true, true) => {
                     let file = settings.playlist.file.as_ref().unwrap();
                     if playlist.as_ref().is_some_and(|w| w.requested() != file.as_path()) {
-                        // Settings loaded with a different file: switch to it.
-                        if let Some(w) = playlist.take() {
-                            w.close();
-                        }
+                        // Settings loaded with a different file: switch to it, but keep
+                        // writing to the old one if the new one can't be opened.
                         match PlaylistWriter::open(file, settings.playlist.append, settings.playlist.options()) {
-                            Ok(w) => *playlist = Some(w),
-                            Err(e) => log::error!("Unable to open playlist file: {e}"),
+                            Ok(w) => {
+                                if let Some(old) = playlist.replace(w) {
+                                    old.close();
+                                }
+                            }
+                            Err(e) => log::error!("Unable to open playlist file {file:?}, still writing to the previous one: {e}"),
                         }
                     } else if let Some(w) = playlist.as_ref() {
                         // Option changes take effect on the running writer.
