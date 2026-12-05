@@ -16,6 +16,8 @@ pub enum PlayerCommand {
     LinkTempo(f64),
     /// Attach a metadata archive to an Opus Quad USB slot (or remove it with `None`).
     MetadataArchive(u8, Option<std::path::PathBuf>),
+    /// Start (`true`) or stop ignoring packets from devices announcing this name.
+    IgnoreDeviceName(String, bool),
 }
 
 type CommandHandler = Box<dyn Fn(PlayerCommand) -> Result<(), String> + Send + Sync>;
