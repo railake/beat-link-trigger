@@ -1028,10 +1028,16 @@ impl Gui {
         egui::Window::new("Ignored Devices").open(&mut open).show(ctx, |ui| {
             ui.label("Packets from devices announcing these names are ignored, one name per line.");
             ui.label("We don't test alongside other software such as ShowKontrol; using both at once is not recommended.");
-            // Keep our own text while editing, so blank lines being typed survive.
-            let text = self.ignored_text.get_or_insert_with(|| self.app.settings.read().ignored_device_names.join("\n"));
+            // Keep our own text while editing, so blank lines being typed survive, but
+            // reload it if the settings changed underneath us (e.g. a file was loaded).
+            let parse = |t: &str| -> Vec<String> { t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect() };
+            let saved = self.app.settings.read().ignored_device_names.clone();
+            if self.ignored_text.as_deref().map(parse).as_ref() != Some(&saved) {
+                self.ignored_text = Some(saved.join("\n"));
+            }
+            let text = self.ignored_text.get_or_insert_with(String::new);
             if ui.add(egui::TextEdit::multiline(text).desired_rows(4).hint_text("TCS-SHOWKONTROL")).changed() {
-                self.app.settings.write().ignored_device_names = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+                self.app.settings.write().ignored_device_names = parse(text);
                 self.app.sync_ignored_device_names();
             }
             let active = self.app.ignored_device_names();
