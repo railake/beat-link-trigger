@@ -5,6 +5,7 @@
 //! a symbol followed by an EDN map, e.g. `status { :peers 1 :bpm 120.0 ... }`.
 
 use crate::config::{CarabinerConfig, SyncMode};
+use crate::follow::{BeatAction, FollowConfig, FollowState};
 use crate::legacy::{parse_edn_all, Edn};
 use beat_link::beat_finder::BeatFinder;
 use beat_link::clock::monotonic_micros;
@@ -22,8 +23,9 @@ use std::time::Duration;
 
 /// How close the Link tempo must be to our target before we leave it alone.
 pub const BPM_TOLERANCE: f64 = 0.00001;
-/// How far off a beat (as a fraction of a beat) Link may drift before we nudge it.
-pub const SKEW_TOLERANCE: f64 = 0.0166;
+/// How far off a beat (as a fraction of a beat) Link may drift before we jump it,
+/// in Jump Only follow mode (see [`crate::follow`]).
+pub const SKEW_TOLERANCE: f64 = crate::follow::JUMP_ONLY_THRESHOLD;
 
 /// A snapshot of the Carabiner connection state.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -53,6 +55,9 @@ struct Inner {
 pub struct Carabiner {
     me: Weak<Carabiner>,
     inner: Mutex<Inner>,
+    /// How the Link timeline follows the CDJs, and any tempo nudge underway.
+    follow_config: Mutex<FollowConfig>,
+    follow: Mutex<FollowState>,
     virtual_cdj: Arc<VirtualCdj>,
     /// Delivered whenever the state changes.
     pub state_changed: ListenerSet<CarabinerState>,
@@ -80,6 +85,8 @@ impl Carabiner {
                 running: None,
                 master_listeners: Vec::new(),
             }),
+            follow_config: Mutex::new(FollowConfig::default()),
+            follow: Mutex::new(FollowState::default()),
             virtual_cdj,
             state_changed: ListenerSet::new(),
             disconnected: ListenerSet::new(),
@@ -115,13 +122,108 @@ impl Carabiner {
         self.state_changed.deliver(&s);
     }
 
-    /// Apply the latency and bar alignment settings.
+    /// Apply the latency, bar alignment and follow mode settings.
     pub fn configure(&self, config: &CarabinerConfig) {
         let mut inner = self.inner.lock();
         inner.state.latency_ms = config.latency_ms;
         inner.state.bars = config.bars;
         drop(inner);
+        if let Err(e) = self.set_follow_config(config.follow.clone()) {
+            log::error!("Ignoring invalid Link follow mode settings: {e}");
+        }
         self.publish();
+    }
+
+    /// The follow mode and its parameters.
+    pub fn follow_config(&self) -> FollowConfig {
+        self.follow_config.lock().clone()
+    }
+
+    /// Change how the Link timeline follows the CDJs. Changing the mode discards
+    /// any nudge in progress and the beat history (like beat-carabiner's
+    /// `set-follow-mode`); changing only parameters keeps them (like
+    /// `adjust-follow-parameters`).
+    pub fn set_follow_config(&self, config: FollowConfig) -> Result<(), String> {
+        config.validate()?;
+        let mode_changed = {
+            let mut current = self.follow_config.lock();
+            let changed = current.mode != config.mode;
+            *current = config.clone();
+            changed
+        };
+        let canceled = {
+            let mut follow = self.follow.lock();
+            if mode_changed {
+                let had = follow.adjustment.is_some();
+                follow.reset();
+                had
+            } else {
+                follow.trim(config.rolling_beats);
+                false
+            }
+        };
+        if canceled {
+            self.check_link_tempo();
+        }
+        Ok(())
+    }
+
+    /// Whether a tempo nudge is underway, and the tempo difference it is applying.
+    pub fn tempo_adjustment(&self) -> Option<f64> {
+        self.follow.lock().adjustment.as_ref().map(|a| a.tempo_delta)
+    }
+
+    fn cancel_adjustment(&self, id: Option<u64>) {
+        if self.follow.lock().cancel(id) {
+            match id {
+                Some(id) => log::info!("Link tempo adjustment {id} ended"),
+                None => log::info!("Link tempo adjustment canceled"),
+            }
+            self.check_link_tempo();
+        }
+    }
+
+    /// Run a tempo adjustment: update the tempo difference every few
+    /// milliseconds, sending it to Link while ramping, until it ends or is
+    /// replaced.
+    fn run_adjustment(&self, id: u64) {
+        let w = self.me.clone();
+        let spawned = thread::Builder::new().name(format!("Link tempo adjustment {id}")).spawn(move || {
+            let mut sent_delta: Option<f64> = None;
+            loop {
+                thread::sleep(crate::follow::ADJUSTMENT_TICK);
+                let Some(c) = w.upgrade() else { break };
+                let now = std::time::Instant::now();
+                let (finished, ramping, delta) = {
+                    let mut follow = c.follow.lock();
+                    match follow.adjustment.as_mut() {
+                        Some(a) if a.id == id => {
+                            if a.finished(now) {
+                                (true, false, 0.0)
+                            } else {
+                                a.tick(now);
+                                (false, a.ramping(now), a.tempo_delta)
+                            }
+                        }
+                        _ => break, // Replaced or canceled.
+                    }
+                };
+                if finished {
+                    c.cancel_adjustment(Some(id));
+                    break;
+                }
+                // Send while ramping, and whenever the delta changes otherwise (with no
+                // ramp, it jumps straight to its full value and must still be sent once).
+                if ramping || sent_delta.map_or(true, |d| (d - delta).abs() > BPM_TOLERANCE) {
+                    sent_delta = Some(delta);
+                    c.check_link_tempo();
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("Unable to start Link tempo adjustment thread: {e}");
+            self.cancel_adjustment(Some(id));
+        }
     }
 
     /// Connect to Carabiner.
@@ -188,6 +290,7 @@ impl Carabiner {
     }
 
     fn cleanup_connection(&self) {
+        self.follow.lock().reset();
         let listeners = {
             let mut inner = self.inner.lock();
             inner.stream = None;
@@ -267,6 +370,7 @@ impl Carabiner {
         let state = self.state();
         match state.target_bpm {
             Some(target) => {
+                let target = target + self.follow.lock().tempo_delta();
                 if (state.link_bpm - target).abs() > BPM_TOLERANCE {
                     let _ = self.send(&format!("bpm {target}"));
                 }
@@ -295,9 +399,20 @@ impl Carabiner {
             _ => raw_beat,
         };
         let target = if candidate < 0 { candidate + 4 } else { candidate };
-        if beat_skew.abs() > SKEW_TOLERANCE || target != raw_beat {
-            log::debug!("Jumping Link timeline: raw beat {raw_beat}, target {target}, skew {beat_skew:.5}");
-            let _ = self.send(&format!("force-beat-at-time {target} {when} 4.0"));
+        let config = self.follow_config();
+        let link_tempo = match self.state().link_bpm {
+            bpm if bpm > 0.0 => bpm,
+            _ => 120.0,
+        };
+        let action = self.follow.lock().on_beat(&config, beat_skew, target != raw_beat, link_tempo, std::time::Instant::now(), raw_beat);
+        match action {
+            BeatAction::Nothing => {}
+            BeatAction::Jump => {
+                // Any adjustment was canceled, so go back to the plain target tempo too.
+                self.check_link_tempo();
+                let _ = self.send(&format!("force-beat-at-time {target} {when} 4.0"));
+            }
+            BeatAction::Adjust(adjustment) => self.run_adjustment(adjustment.id),
         }
     }
 
@@ -574,5 +689,81 @@ mod tests {
         carabiner.handle_responses("beat-at-time { :when 100 :quantum 4.0 :beat 7.4 }\n");
         carabiner.handle_responses("status { :peers 0 :bpm 99.0 :start 0 :beat 0.0 }\n");
         assert!((carabiner.state().link_bpm - 99.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tempo_if_close_nudges_link_tempo_then_restores_it() {
+        nudge_and_restore(100.0);
+    }
+
+    #[test]
+    fn tempo_if_close_nudges_without_ramps() {
+        nudge_and_restore(0.0);
+    }
+
+    fn nudge_and_restore(ramp_ms: f64) {
+        let link = beat_link::ProDjLink::new(NetworkConfig::default());
+        let carabiner = Carabiner::new(link.virtual_cdj.clone(), &link.beat_finder);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<String>();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"status { :peers 1 :bpm 120.0 :start 1 :beat 2.0 }\n").unwrap();
+            let mut buf = [0u8; 4096];
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            while let Ok(n) = s.read(&mut buf) {
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                // Like Carabiner, report the new tempo after each change.
+                for bpm in text.lines().filter_map(|l| l.strip_prefix("bpm ")) {
+                    let _ = s.write_all(format!("status {{ :peers 1 :bpm {bpm} :start 1 :beat 2.0 }}\n").as_bytes());
+                }
+                if n == 0 || tx.send(text).is_err() {
+                    break;
+                }
+            }
+        });
+        carabiner.connect("127.0.0.1", port).unwrap();
+        for _ in 0..100 {
+            if carabiner.state().link_peers == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Pretend we are following a CDJ at 120 BPM (as lock_tempo would in Passive mode).
+        carabiner.inner.lock().state.target_bpm = Some(120.0);
+        let follow = FollowConfig { mode: crate::follow::FollowMode::TempoIfClose, rolling_beats: 3, convergence_ms: 400.0, ramp_ms, ..Default::default() };
+        carabiner.set_follow_config(follow).unwrap();
+
+        // Link is 0.04 beats (20 ms) ahead on three beats: a nudge, not a jump.
+        for (when, beat) in [(1000, "8.04"), (1500, "9.04"), (2000, "10.04")] {
+            carabiner.handle_responses(&format!("beat-at-time {{ :when {when} :quantum 4.0 :beat {beat} }}\n"));
+        }
+        assert!(carabiner.tempo_adjustment().is_some(), "adjustment started");
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && carabiner.tempo_adjustment().is_some() {
+            if let Ok(text) = rx.recv_timeout(Duration::from_millis(50)) {
+                seen.push_str(&text);
+            }
+        }
+        assert!(carabiner.tempo_adjustment().is_none(), "adjustment ended");
+        while let Ok(text) = rx.recv_timeout(Duration::from_millis(200)) {
+            seen.push_str(&text);
+        }
+        let bpms: Vec<f64> = seen.lines().filter_map(|l| l.strip_prefix("bpm ")).filter_map(|v| v.parse().ok()).collect();
+        assert!(bpms.iter().any(|b| *b < 119.99), "Link was slowed down: {bpms:?}");
+        assert!(bpms.iter().all(|b| *b >= 120.0 * 0.98 - 1e-9), "within the 2% limit: {bpms:?}");
+        assert_eq!(*bpms.last().unwrap(), 120.0, "tempo restored afterwards: {bpms:?}");
+        assert!(!seen.contains("force-beat-at-time"), "no jumps: {seen}");
+
+        // A big divergence still jumps.
+        carabiner.handle_responses("beat-at-time { :when 3000 :quantum 4.0 :beat 11.45 }\n");
+        let mut jumped = String::new();
+        while let Ok(text) = rx.recv_timeout(Duration::from_millis(300)) {
+            jumped.push_str(&text);
+        }
+        assert!(jumped.contains("force-beat-at-time 11 3000 4.0"), "{jumped}");
+        carabiner.disconnect();
     }
 }

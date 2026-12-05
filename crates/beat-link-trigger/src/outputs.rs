@@ -16,10 +16,16 @@ pub enum PlayerCommand {
     LinkTempo(f64),
     /// Attach a metadata archive to an Opus Quad USB slot (or remove it with `None`).
     MetadataArchive(u8, Option<std::path::PathBuf>),
+    /// Change the Link follow mode: switch to `mode` (resetting its parameters
+    /// to defaults) if given, then apply the named parameters.
+    FollowMode(Option<crate::follow::FollowMode>, Vec<(String, f64)>),
+    /// Start (`true`) or stop ignoring packets from devices announcing this name.
+    IgnoreDeviceName(String, bool),
 }
 
 type CommandHandler = Box<dyn Fn(PlayerCommand) -> Result<(), String> + Send + Sync>;
 type TimeQuery = Box<dyn Fn(u8) -> Option<i64> + Send + Sync>;
+type FollowQuery = Box<dyn Fn() -> crate::follow::FollowConfig + Send + Sync>;
 
 /// The hub through which triggers and expressions reach the outside world.
 pub struct Outputs {
@@ -27,11 +33,12 @@ pub struct Outputs {
     pub osc: OscSender,
     command_handler: RwLock<Option<CommandHandler>>,
     time_query: RwLock<Option<TimeQuery>>,
+    follow_query: RwLock<Option<FollowQuery>>,
 }
 
 impl Outputs {
     pub fn new() -> Self {
-        Outputs { midi: MidiOutputs::new(), osc: OscSender::new(), command_handler: RwLock::new(None), time_query: RwLock::new(None) }
+        Outputs { midi: MidiOutputs::new(), osc: OscSender::new(), command_handler: RwLock::new(None), time_query: RwLock::new(None), follow_query: RwLock::new(None) }
     }
 
     /// An instance whose MIDI output only records messages (for tests).
@@ -60,6 +67,18 @@ impl Outputs {
             Some(h) => h(cmd),
             None => Err("Not connected to a DJ Link network".into()),
         }
+    }
+
+    pub fn set_follow_query<F>(&self, f: F)
+    where
+        F: Fn() -> crate::follow::FollowConfig + Send + Sync + 'static,
+    {
+        *self.follow_query.write() = Some(Box::new(f));
+    }
+
+    /// The Link follow mode in effect (the default when not running in the app).
+    pub fn query_follow(&self) -> crate::follow::FollowConfig {
+        self.follow_query.read().as_ref().map(|q| q()).unwrap_or_default()
     }
 
     pub fn query_time(&self, player: u8) -> Option<i64> {

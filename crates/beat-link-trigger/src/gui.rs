@@ -117,6 +117,8 @@ pub struct Gui {
     show_load_track: bool,
     show_load_settings: bool,
     show_archives: bool,
+    show_ignored: bool,
+    ignored_text: Option<String>,
     archives: ArchivesState,
     shows_open: Vec<bool>,
     midi_outputs: Vec<String>,
@@ -164,6 +166,8 @@ impl Gui {
             show_load_track: false,
             show_load_settings: false,
             show_archives: false,
+            show_ignored: false,
+            ignored_text: None,
             archives: ArchivesState {
                 paths,
                 key: String::new(),
@@ -413,6 +417,10 @@ impl Gui {
                         ui.close_menu();
                     }
                     ui.separator();
+                    if ui.button("Ignored Devices…").on_hover_text("Ignore packets from devices by the name they announce, for example TCS-SHOWKONTROL.").clicked() {
+                        self.show_ignored = true;
+                        ui.close_menu();
+                    }
                     if ui.button("Opus Quad Metadata Archives…").on_hover_text("Attach or create the archives of USB media needed to get track metadata from an Opus Quad.").clicked() {
                         self.show_archives = true;
                         ui.close_menu();
@@ -859,6 +867,7 @@ impl Gui {
         egui::Window::new("Carabiner Connection").open(&mut open).show(ctx, |ui| {
             let state = self.app.carabiner.state();
             let mut cfg = self.app.settings.read().carabiner.clone();
+            let orig = cfg.clone();
             ui.horizontal(|ui| {
                 ui.label("Host:");
                 ui.text_edit_singleline(&mut self.carabiner_host);
@@ -911,6 +920,18 @@ impl Gui {
                     }
                 }
             }
+            // Start from the live follow settings, which expressions may have
+            // changed, and save only the fields the user actually edited.
+            let live_follow = self.app.carabiner.follow_config();
+            if let Some(follow) = Self::follow_mode_ui(ui, &live_follow) {
+                match self.app.carabiner.set_follow_config(follow.clone()) {
+                    Ok(()) => self.app.settings.write().carabiner.follow = follow,
+                    Err(e) => self.notify(e),
+                }
+            }
+            if let Some(delta) = self.app.carabiner.tempo_adjustment() {
+                ui.label(format!("Nudging Link tempo by {delta:+.3} BPM"));
+            }
             ui.separator();
             ui.label(format!(
                 "Link tempo: {:.2} BPM   Peers: {}   Target: {}",
@@ -918,12 +939,115 @@ impl Gui {
                 state.link_peers,
                 state.target_bpm.map(|t| format!("{t:.2}")).unwrap_or_else(|| "none".into())
             ));
-            if cfg != self.app.settings.read().carabiner {
-                self.app.carabiner.configure(&cfg);
-                self.app.settings.write().carabiner = cfg;
+            if cfg != orig {
+                // Copy only the connection fields onto the current settings, so
+                // follow-mode changes made elsewhere this frame are kept.
+                let updated = {
+                    let mut settings = self.app.settings.write();
+                    let c = &mut settings.carabiner;
+                    c.host = cfg.host;
+                    c.port = cfg.port;
+                    c.latency_ms = cfg.latency_ms;
+                    c.bars = cfg.bars;
+                    c.sync_mode = cfg.sync_mode;
+                    c.clone()
+                };
+                self.app.carabiner.configure(&updated);
             }
         });
         self.show_carabiner = open;
+    }
+
+    /// Controls for how the Link timeline follows the CDJs (the Rust version of
+    /// the Ableton Sync Config show). Returns a new configuration only when the
+    /// user changed something and the result is valid. Widgets only write values
+    /// they were edited to, so stored values outside a slider's range survive.
+    fn follow_mode_ui(ui: &mut egui::Ui, follow: &crate::follow::FollowConfig) -> Option<crate::follow::FollowConfig> {
+        use crate::follow::FollowMode;
+        let mut result = None;
+        egui::CollapsingHeader::new(format!("Follow mode: {}", follow.mode.label())).id_salt("follow-mode").show(ui, |ui| {
+            let mut edit = follow.clone();
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                for m in FollowMode::ALL {
+                    if ui.radio(edit.mode == m, m.label()).clicked() && edit.mode != m {
+                        edit = edit.for_mode(m);
+                        changed = true;
+                    }
+                }
+            });
+            let mut threshold = edit.jump_beat_threshold() * 100.0;
+            ui.horizontal(|ui| {
+                ui.label("Jump beat threshold (%):");
+                if ui.add(egui::DragValue::new(&mut threshold).range(0.1..=49.9).speed(0.1)).changed() {
+                    if let Ok(e) = edit.with_params(&[("jump-beat-threshold".into(), threshold / 100.0)]) {
+                        edit = e;
+                        changed = true;
+                    }
+                }
+            });
+            let mut ramp_edited = false;
+            ui.add_enabled_ui(edit.mode == FollowMode::TempoIfClose, |ui| {
+                egui::Grid::new("follow-params").num_columns(2).show(ui, |ui| {
+                    ui.label("Tempo ms threshold:");
+                    let mut v = edit.tempo_ms_threshold;
+                    if ui.add(egui::DragValue::new(&mut v).range(0.1..=f64::MAX)).changed() {
+                        edit.tempo_ms_threshold = v;
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label("Rolling beats:");
+                    let mut v = edit.rolling_beats;
+                    if ui.add(egui::DragValue::new(&mut v).range(1..=usize::MAX)).changed() {
+                        edit.rolling_beats = v;
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label("Tempo change limit (%):");
+                    let mut limit = edit.tempo_change_limit * 100.0;
+                    if ui.add(egui::DragValue::new(&mut limit).range(0.01..=f64::MAX).speed(0.1)).changed() {
+                        edit.tempo_change_limit = limit / 100.0;
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label("Convergence ms:");
+                    let mut v = edit.convergence_ms;
+                    if ui.add(egui::DragValue::new(&mut v).range(200.0..=f64::MAX).speed(10.0)).changed() {
+                        edit.convergence_ms = v;
+                        changed = true;
+                        ramp_edited = true;
+                    }
+                    ui.end_row();
+                    ui.label("Ramp ms (0 for none):");
+                    let mut v = edit.ramp_ms;
+                    if ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::MAX).speed(10.0)).changed() {
+                        edit.ramp_ms = v;
+                        changed = true;
+                        ramp_edited = true;
+                    }
+                    ui.end_row();
+                    if ui.checkbox(&mut edit.debug_beats, "Debug beats").changed() {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+            });
+            if ramp_edited {
+                // Keep the ramp legal while the user drags either value.
+                edit.ramp_ms = edit.ramp_ms.min((edit.convergence_ms / 2.0).floor());
+                if edit.ramp_ms > 0.0 && edit.ramp_ms < 100.0 {
+                    edit.ramp_ms = 100.0_f64.min((edit.convergence_ms / 2.0).floor());
+                }
+            }
+            match edit.validate() {
+                Ok(()) if changed => result = Some(edit),
+                Ok(()) => {}
+                Err(e) => {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+            }
+        });
+        result
     }
 
     // ------------------------------------------------------------------ simulator
@@ -1015,6 +1139,34 @@ impl Gui {
         self.show_overlay = open;
     }
 
+    fn ignored_devices_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_ignored;
+        egui::Window::new("Ignored Devices").open(&mut open).show(ctx, |ui| {
+            ui.label("Packets from devices announcing these names are ignored, one name per line.");
+            ui.label("We don't test alongside other software such as ShowKontrol; using both at once is not recommended.");
+            // Keep our own text while editing, so blank lines being typed survive, but
+            // reload it if the settings changed underneath us (e.g. a file was loaded).
+            let parse = |t: &str| -> Vec<String> { t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect() };
+            let saved = self.app.settings.read().ignored_device_names.clone();
+            if self.ignored_text.as_deref().map(parse).as_ref() != Some(&saved) {
+                self.ignored_text = Some(saved.join("\n"));
+            }
+            let text = self.ignored_text.get_or_insert_with(String::new);
+            if ui.add(egui::TextEdit::multiline(text).desired_rows(4).hint_text("TCS-SHOWKONTROL")).changed() {
+                self.app.settings.write().ignored_device_names = parse(text);
+                self.app.sync_ignored_device_names();
+            }
+            let active = self.app.ignored_device_names();
+            if !active.is_empty() {
+                ui.label(format!("Now ignoring: {}", active.join(", ")));
+            }
+        });
+        self.show_ignored = open;
+        if !open {
+            self.ignored_text = None; // Reload from settings next time.
+        }
+    }
+
     fn playlist_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_playlist;
         egui::Window::new("Playlist Writer").open(&mut open).show(ctx, |ui| {
@@ -1022,7 +1174,9 @@ impl Gui {
             let mut file = cfg.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             ui.horizontal(|ui| {
                 ui.label("CSV file:");
-                if ui.text_edit_singleline(&mut file).changed() {
+                // The file can't change while writing, or each keystroke would open a new file.
+                let edit = ui.add_enabled(!cfg.enabled, egui::TextEdit::singleline(&mut file));
+                if edit.on_disabled_hover_text("Turn off Writing to choose a different file.").changed() {
                     cfg.file = if file.trim().is_empty() { None } else { Some(PathBuf::from(file.trim())) };
                 }
             });
@@ -1030,18 +1184,21 @@ impl Gui {
                 ui.label("Minimum seconds played:");
                 ui.add(egui::DragValue::new(&mut cfg.min_play_seconds).range(0..=600));
             });
+            ui.checkbox(&mut cfg.on_air_only, "Only when On-Air");
             ui.checkbox(&mut cfg.master_only, "Only the tempo master");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut cfg.split, "Start a new file after all players stopped for");
+                ui.add_enabled(cfg.split, egui::DragValue::new(&mut cfg.split_after_minutes).range(1..=720));
+                ui.label("minutes");
+            });
             ui.checkbox(&mut cfg.append, "Append to existing file");
             ui.checkbox(&mut cfg.enabled, "Writing");
             if let Some(f) = self.app.playlist_file() {
                 ui.label(format!("Writing to {}", f.display()));
             }
             if cfg != self.app.settings.read().playlist {
-                let restart = cfg.enabled != self.app.settings.read().playlist.enabled;
                 self.app.settings.write().playlist = cfg;
-                if restart {
-                    self.app.apply_services();
-                }
+                self.app.apply_services();
             }
         });
         self.show_playlist = open;
@@ -1413,8 +1570,9 @@ State: locals[\"key\"] and globals[\"key\"] (also .get, .set, .increment, .remov
 Functions: midi_note_on(out, note, vel, ch), midi_note_off(out, note, ch), midi_cc(out, cc, value, ch), \
 midi_send(out, [bytes]), midi_outputs(), osc_send(host, port, address, args), udp_send(host, port, text), \
 tcp_send(host, port, text), send_sync_mode(player, bool), appoint_tempo_master(player), fader_start([start], [stop]), \
-send_on_air([channels]), set_link_tempo(bpm), playback_time(player), attach_metadata_archive(slot, path), \
-detach_metadata_archive(slot), now_ms(), sleep_ms(ms), format_time(ms), \
+send_on_air([channels]), set_link_tempo(bpm), set_follow_mode(\"tempo-if-close\", #{convergence_ms: 3000}), \
+adjust_follow_parameters(#{rolling_beats: 7}), get_follow_mode(), playback_time(player), attach_metadata_archive(slot, path), \
+detach_metadata_archive(slot), ignore_device_name(name), unignore_device_name(name), now_ms(), sleep_ms(ms), format_time(ms), \
 log_info/log_warn/log_error/log_debug(text), print(text). Set globals[\"use_fixed_sync_bpm\"] to override sync tempo.";
 
 impl eframe::App for Gui {
@@ -1460,6 +1618,9 @@ impl eframe::App for Gui {
         }
         if self.show_archives {
             self.archives_window(ctx);
+        }
+        if self.show_ignored {
+            self.ignored_devices_window(ctx);
         }
         if self.show_logs {
             self.logs_window(ctx);

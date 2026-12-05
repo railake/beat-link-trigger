@@ -8,7 +8,7 @@ use crate::config::{Settings, SyncMode};
 use crate::expressions::ExpressionEngine;
 use crate::outputs::{Outputs, PlayerCommand};
 use crate::overlay::{DeviceInfo, OverlayServer, OverlaySource};
-use crate::playlist::{PlaylistOptions, PlaylistWriter};
+use crate::playlist::PlaylistWriter;
 use crate::shows::{Show, ShowRunner};
 use crate::simulator::{SimEvent, Simulator};
 use crate::triggers::{Environment, TriggerEngine};
@@ -136,6 +136,7 @@ impl App {
         app.triggers.set_carabiner(Some(app.carabiner.clone()));
         app.carabiner.configure(&settings.carabiner);
         app.link.archives.set_database_key(app.options.database_key.clone());
+        app.sync_ignored_device_names();
         app.sync_archives();
         app.triggers.load(&settings);
         for path in settings.shows.clone() {
@@ -182,6 +183,8 @@ impl App {
         });
         let w = self.me.clone();
         self.outputs.set_time_query(move |p| w.upgrade().and_then(|a| a.position_ms(p)));
+        let w = self.me.clone();
+        self.outputs.set_follow_query(move || w.upgrade().map(|a| a.carabiner.follow_config()).unwrap_or_default());
         let w = self.me.clone();
         self.carabiner.disconnected.add(move |unexpected| {
             if *unexpected {
@@ -266,7 +269,47 @@ impl App {
                 self.detach_archive(slot);
                 Ok(())
             }
+            PlayerCommand::FollowMode(mode, params) => {
+                let current = self.carabiner.follow_config();
+                let base = match mode {
+                    Some(m) => current.for_mode(m),
+                    None => current,
+                };
+                let config = base.with_params(&params)?;
+                self.carabiner.set_follow_config(config.clone())?;
+                // Keep the settings (and so the Carabiner window and saved file) in step.
+                self.settings.write().carabiner.follow = config;
+                Ok(())
+            }
+            PlayerCommand::IgnoreDeviceName(name, ignore) => {
+                if ignore {
+                    self.link.device_finder.add_ignored_device_name(&name);
+                } else {
+                    self.link.device_finder.remove_ignored_device_name(&name);
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Make the device finder ignore exactly the device names in the settings
+    /// (names added by expressions since are dropped too).
+    pub fn sync_ignored_device_names(&self) {
+        let wanted: Vec<String> = self.settings.read().ignored_device_names.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+        let finder = &self.link.device_finder;
+        for name in finder.ignored_device_names() {
+            if !wanted.contains(&name) {
+                finder.remove_ignored_device_name(&name);
+            }
+        }
+        for name in &wanted {
+            finder.add_ignored_device_name(name);
+        }
+    }
+
+    /// The device names currently being ignored (from settings and expressions).
+    pub fn ignored_device_names(&self) -> Vec<String> {
+        self.link.device_finder.ignored_device_names()
     }
 
     // ------------------------------------------------------------------ Opus Quad metadata archives
@@ -497,6 +540,7 @@ impl App {
     pub fn apply_settings(&self, settings: Settings) {
         *self.settings.write() = settings.clone();
         self.carabiner.configure(&settings.carabiner);
+        self.sync_ignored_device_names();
         self.sync_archives();
         self.triggers.load(&settings);
         self.apply_services();
@@ -580,8 +624,7 @@ impl App {
             let wanted = settings.playlist.enabled && settings.playlist.file.is_some();
             match (wanted, playlist.is_some()) {
                 (true, false) => {
-                    let opts = PlaylistOptions { min_play_seconds: settings.playlist.min_play_seconds, on_air_only: false, master_only: settings.playlist.master_only };
-                    match PlaylistWriter::open(settings.playlist.file.as_ref().unwrap(), settings.playlist.append, opts) {
+                    match PlaylistWriter::open(settings.playlist.file.as_ref().unwrap(), settings.playlist.append, settings.playlist.options()) {
                         Ok(w) => *playlist = Some(w),
                         Err(e) => log::error!("Unable to open playlist file: {e}"),
                     }
@@ -591,7 +634,26 @@ impl App {
                         w.close();
                     }
                 }
-                _ => {}
+                (true, true) => {
+                    let file = settings.playlist.file.as_ref().unwrap();
+                    if playlist.as_ref().is_some_and(|w| w.requested() != file.as_path()) {
+                        // Settings loaded with a different file: switch to it, but keep
+                        // writing to the old one if the new one can't be opened.
+                        match PlaylistWriter::open(file, settings.playlist.append, settings.playlist.options()) {
+                            Ok(w) => {
+                                if let Some(old) = playlist.replace(w) {
+                                    old.close();
+                                }
+                            }
+                            Err(e) => log::error!("Unable to open playlist file {file:?}, still writing to the previous one: {e}"),
+                        }
+                    }
+                    // Option changes take effect on the running writer (even if switching files failed).
+                    if let Some(w) = playlist.as_ref() {
+                        w.set_options(settings.playlist.options());
+                    }
+                }
+                (false, false) => {}
             }
         }
     }
@@ -601,7 +663,7 @@ impl App {
     }
 
     pub fn playlist_file(&self) -> Option<PathBuf> {
-        self.playlist.lock().as_ref().map(|p| p.file().to_path_buf())
+        self.playlist.lock().as_ref().map(|p| p.file())
     }
 
     /// Generate the expression report HTML.
@@ -724,6 +786,51 @@ mod tests {
         // Loading settings without archives detaches them.
         app.apply_settings(Settings::default());
         assert!(app.archives().attached().is_empty());
+        app.shutdown();
+    }
+
+    #[test]
+    fn follow_mode_from_settings_and_expressions() {
+        use crate::follow::FollowMode;
+        let mut settings = Settings::default();
+        settings.carabiner.follow.mode = FollowMode::TempoIfClose;
+        let app = App::new(settings, AppOptions::default());
+        assert_eq!(app.carabiner.follow_config().mode, FollowMode::TempoIfClose);
+
+        let e = app.expressions.engine();
+        e.eval::<()>("adjust_follow_parameters(#{rolling_beats: 7, convergence_ms: 3000})").unwrap();
+        let c = app.carabiner.follow_config();
+        assert_eq!((c.rolling_beats, c.convergence_ms), (7, 3000.0));
+        assert_eq!(app.current_settings().carabiner.follow, c, "expression changes are saved too");
+        assert_eq!(e.eval::<String>("get_follow_mode().mode").unwrap(), "tempo-if-close");
+        assert_eq!(e.eval::<f64>("get_follow_mode().jump_beat_threshold").unwrap(), 0.4);
+
+        // Switching mode resets parameters to their defaults, like beat-carabiner.
+        e.eval::<()>("set_follow_mode(\"jump-only\")").unwrap();
+        assert_eq!(app.carabiner.follow_config().mode, FollowMode::JumpOnly);
+        e.eval::<()>("set_follow_mode(\"tempo-if-close\", #{jump_beat_threshold: 0.3})").unwrap();
+        let c = app.carabiner.follow_config();
+        assert_eq!((c.rolling_beats, c.tempo_if_close_threshold), (5, 0.3));
+        assert!(e.eval::<()>("set_follow_mode(\"sideways\")").is_err());
+        assert!(e.eval::<()>("adjust_follow_parameters(#{ramp_ms: 50})").is_err());
+        app.shutdown();
+    }
+
+    #[test]
+    fn ignored_device_names_follow_settings_and_expressions() {
+        let settings = Settings { ignored_device_names: vec!["TCS-SHOWKONTROL".into(), "  ".into()], ..Default::default() };
+        let app = App::new(settings, AppOptions::default());
+        assert_eq!(app.ignored_device_names(), vec!["TCS-SHOWKONTROL".to_string()]);
+
+        // Expressions can add and remove names at runtime, like the Java addIgnoredDeviceName.
+        app.expressions.engine().eval::<()>("ignore_device_name(\"rekordbox\")").unwrap();
+        assert!(app.link.device_finder.is_device_name_ignored("rekordbox"));
+        app.expressions.engine().eval::<()>("unignore_device_name(\"TCS-SHOWKONTROL\")").unwrap();
+        assert_eq!(app.ignored_device_names(), vec!["rekordbox".to_string()]);
+
+        // Applying settings resets the list to what they say.
+        app.apply_settings(Settings::default());
+        assert!(app.ignored_device_names().is_empty());
         app.shutdown();
     }
 
