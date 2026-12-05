@@ -156,7 +156,7 @@ Status: ✅ ported, ◐ partially ported, ✗ not ported.
 | `expression-report` | `report.rs` | ✅ (no in-page edit buttons) |
 | `logs` | `logs.rs` | ✅ |
 | `prefs`, `settings` | `config.rs`, `legacy.rs` | ✅ JSON, plus Java `.blt`/`.bls` import |
-| `menus`, `about`, `help` | `gui.rs` | ◐ the embedded user guide is not bundled |
+| `menus`, `about`, `help` | `gui.rs` | ◐ the embedded user guide is not bundled; window sizes and positions are saved (eframe persistence) |
 | `nrepl` | — | ✗ not applicable without Clojure |
 
 ## How this rewrite was verified
