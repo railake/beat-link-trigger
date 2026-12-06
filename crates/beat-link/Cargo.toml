@@ -22,7 +22,9 @@ if-addrs = "0.13"
 mac_address = "1.1"
 socket2 = { version = "0.5", features = ["all"] }
 sha1_smol = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Private, randomly named temporary folder for extracted archive databases.
+tempfile = "3"
+zip ={ version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.32", optional = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -32,7 +32,10 @@ impl Edn {
     /// Look up a keyword in a map (tagged values are looked through).
     pub fn get(&self, key: &str) -> Option<&Edn> {
         match self {
-            Edn::Map(entries) => entries.iter().find(|(k, _)| matches!(k, Edn::Keyword(s) if s == key)).map(|(_, v)| v),
+            Edn::Map(entries) => entries
+                .iter()
+                .find(|(k, _)| matches!(k, Edn::Keyword(s) if s == key))
+                .map(|(_, v)| v),
             Edn::Tagged(_, inner) => inner.get(key),
             _ => None,
         }
@@ -93,7 +96,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn err<T>(&self, message: impl Into<String>) -> Result<T, EdnError> {
-        Err(EdnError { position: self.pos, message: message.into() })
+        Err(EdnError {
+            position: self.pos,
+            message: message.into(),
+        })
     }
 
     fn skip_ws(&mut self) {
@@ -111,7 +117,21 @@ impl<'a> Reader<'a> {
     }
 
     fn is_delim(b: u8) -> bool {
-        matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';')
+        matches!(
+            b,
+            b' ' | b'\t'
+                | b'\n'
+                | b'\r'
+                | b','
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'"'
+                | b';'
+        )
     }
 
     fn token(&mut self) -> &'a str {
@@ -148,7 +168,9 @@ impl<'a> Reader<'a> {
             match b {
                 b'"' => return Ok(Edn::Str(String::from_utf8_lossy(&out).into_owned())),
                 b'\\' => {
-                    let Some(&e) = self.s.get(self.pos) else { break };
+                    let Some(&e) = self.s.get(self.pos) else {
+                        break;
+                    };
                     self.pos += 1;
                     match e {
                         b'n' => out.push(b'\n'),
@@ -157,8 +179,13 @@ impl<'a> Reader<'a> {
                         b'"' => out.push(b'"'),
                         b'\\' => out.push(b'\\'),
                         b'u' => {
-                            let hex = std::str::from_utf8(self.s.get(self.pos..self.pos + 4).unwrap_or(b"")).unwrap_or("");
-                            if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                            let hex = std::str::from_utf8(
+                                self.s.get(self.pos..self.pos + 4).unwrap_or(b""),
+                            )
+                            .unwrap_or("");
+                            if let Some(c) =
+                                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                            {
                                 let mut buf = [0u8; 4];
                                 out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                             }
@@ -176,7 +203,9 @@ impl<'a> Reader<'a> {
     /// Read one value; `None` means a discarded (`#_`) form.
     fn read_value(&mut self) -> Result<Option<Edn>, EdnError> {
         self.skip_ws();
-        let Some(&b) = self.s.get(self.pos) else { return self.err("unexpected end of input") };
+        let Some(&b) = self.s.get(self.pos) else {
+            return self.err("unexpected end of input");
+        };
         let v = match b {
             b'{' => {
                 self.pos += 1;
@@ -250,7 +279,10 @@ impl<'a> Reader<'a> {
                     "false" => Edn::Bool(false),
                     _ => {
                         let first = t.as_bytes()[0];
-                        let numeric = first.is_ascii_digit() || ((first == b'-' || first == b'+') && t.len() > 1 && t.as_bytes()[1].is_ascii_digit());
+                        let numeric = first.is_ascii_digit()
+                            || ((first == b'-' || first == b'+')
+                                && t.len() > 1
+                                && t.as_bytes()[1].is_ascii_digit());
                         if numeric {
                             let clean = t.trim_end_matches(['N', 'M']);
                             if let Ok(i) = clean.parse::<i64>() {
@@ -273,7 +305,10 @@ impl<'a> Reader<'a> {
 
 /// Parse every top-level EDN value in a text (e.g. a burst of Carabiner responses).
 pub fn parse_edn_all(text: &str) -> Result<Vec<Edn>, EdnError> {
-    let mut r = Reader { s: text.as_bytes(), pos: 0 };
+    let mut r = Reader {
+        s: text.as_bytes(),
+        pos: 0,
+    };
     let mut out = Vec::new();
     loop {
         r.skip_ws();
@@ -288,7 +323,10 @@ pub fn parse_edn_all(text: &str) -> Result<Vec<Edn>, EdnError> {
 
 /// Parse a single EDN value from text.
 pub fn parse_edn(text: &str) -> Result<Edn, EdnError> {
-    let mut r = Reader { s: text.as_bytes(), pos: 0 };
+    let mut r = Reader {
+        s: text.as_bytes(),
+        pos: 0,
+    };
     loop {
         if let Some(v) = r.read_value()? {
             return Ok(v);
@@ -327,13 +365,25 @@ pub fn import_trigger(m: &Edn) -> TriggerConfig {
     if let Some(s) = m.get("comment").and_then(Edn::as_str) {
         t.comment = s.trim().to_string();
     }
-    if let Some(n) = m.get("players").and_then(|p| p.get("number")).and_then(Edn::as_i64) {
+    if let Some(n) = m
+        .get("players")
+        .and_then(|p| p.get("number"))
+        .and_then(Edn::as_i64)
+    {
         t.players = PlayerChoice::from(n as i8);
     }
-    if let Some(name) = m.get("outputs").and_then(|o| o.get("full-name")).and_then(Edn::as_str) {
+    if let Some(name) = m
+        .get("outputs")
+        .and_then(|o| o.get("full-name"))
+        .and_then(Edn::as_str)
+    {
         t.output = Some(name.trim_start_matches("CoreMIDI4J - ").to_string());
     }
-    if let Some(msg) = m.get("message").and_then(Edn::as_str).and_then(MessageKind::from_label) {
+    if let Some(msg) = m
+        .get("message")
+        .and_then(Edn::as_str)
+        .and_then(MessageKind::from_label)
+    {
         t.message = msg;
     }
     if let Some(n) = m.get("note").and_then(Edn::as_i64) {
@@ -345,14 +395,21 @@ pub fn import_trigger(m: &Edn) -> TriggerConfig {
     t.enabled = match m.get("enabled") {
         Some(Edn::Bool(true)) => EnabledMode::Always,
         Some(Edn::Bool(false)) => EnabledMode::Never,
-        Some(v) => v.as_str().and_then(EnabledMode::from_label).unwrap_or_default(),
+        Some(v) => v
+            .as_str()
+            .and_then(EnabledMode::from_label)
+            .unwrap_or_default(),
         None => EnabledMode::Never,
     };
     if let Some(b) = m.get("send").and_then(Edn::as_bool) {
         t.send = b;
     }
     if let Some(s) = m.get("start").and_then(Edn::as_str) {
-        t.start = if s == "Continue" { ClockStart::Continue } else { ClockStart::Start };
+        t.start = if s == "Continue" {
+            ClockStart::Continue
+        } else {
+            ClockStart::Start
+        };
     }
     if let Some(b) = m.get("stop").and_then(Edn::as_bool) {
         t.stop = b;
@@ -365,7 +422,9 @@ pub fn import_trigger(m: &Edn) -> TriggerConfig {
     }
     let mut legacy = string_map(m.get("expressions"));
     if let Some(s) = m.get("custom-enabled").and_then(Edn::as_str) {
-        legacy.entry("enabled".into()).or_insert_with(|| s.to_string());
+        legacy
+            .entry("enabled".into())
+            .or_insert_with(|| s.to_string());
     }
     for (kind, src) in &legacy {
         t.expressions.insert(kind.clone(), porting_stub(src));
@@ -376,7 +435,19 @@ pub fn import_trigger(m: &Edn) -> TriggerConfig {
 
 /// Convert a parsed `.blt` (or preferences) map into settings.
 pub fn import_settings(root: &Edn) -> Settings {
-    let mut s = Settings { triggers: Vec::new(), ..Settings::default() };
+    import_settings_onto(Settings::default(), root)
+}
+
+/// Replace the triggers and global expressions in `base` with those of a parsed
+/// `.blt` map, taking the Carabiner and overlay values the file has. Everything the
+/// Java format has no place for (recorder, presets, archives, appearance, …) is kept.
+pub fn import_settings_onto(base: Settings, root: &Edn) -> Settings {
+    let mut s = Settings {
+        triggers: Vec::new(),
+        expressions: BTreeMap::new(),
+        legacy_expressions: BTreeMap::new(),
+        ..base
+    };
     if let Some(triggers) = root.get("triggers").and_then(Edn::as_seq) {
         s.triggers = triggers.iter().map(import_trigger).collect();
     }
@@ -388,9 +459,8 @@ pub fn import_settings(root: &Edn) -> Settings {
         s.expressions.insert(kind.clone(), porting_stub(src));
     }
     s.legacy_expressions = legacy;
-    if let Some(b) = root.get("send-status?").and_then(Edn::as_bool) {
-        s.send_status = b;
-    }
+    // `:send-status?` (Use Real Player Number?) is ignored: BLT now always acts as a
+    // player when a player number is free.
     if let Some(c) = root.get("carabiner") {
         if let Some(p) = c.get("port").and_then(Edn::as_i64) {
             s.carabiner.port = p as u16;
@@ -402,7 +472,11 @@ pub fn import_settings(root: &Edn) -> Settings {
             s.carabiner.bars = b;
         }
     }
-    if let Some(p) = root.get("overlay").and_then(|o| o.get("port")).and_then(Edn::as_i64) {
+    if let Some(p) = root
+        .get("overlay")
+        .and_then(|o| o.get("port"))
+        .and_then(Edn::as_i64)
+    {
         s.overlay.port = p as u16;
     }
     s
@@ -410,12 +484,21 @@ pub fn import_settings(root: &Edn) -> Settings {
 
 /// Read a `.blt` trigger file from the Java version.
 pub fn import_blt(path: &Path) -> io::Result<Settings> {
+    import_blt_onto(path, Settings::default())
+}
+
+/// Read a `.blt` trigger file from the Java version on top of `base` (see
+/// [`import_settings_onto`]).
+pub fn import_blt_onto(path: &Path, base: Settings) -> io::Result<Settings> {
     let text = fs::read_to_string(path)?;
     let edn = parse_edn(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if edn.get("beat-link-trigger-version").is_none() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Not a Beat Link Trigger file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Not a Beat Link Trigger file",
+        ));
     }
-    Ok(import_settings(&edn))
+    Ok(import_settings_onto(base, &edn))
 }
 
 #[cfg(test)]
@@ -468,8 +551,60 @@ mod tests {
         assert_eq!(t2.players, PlayerChoice::Player(2));
         assert_eq!(s.legacy_expressions["setup"], "(println \"hi\\n\")");
         assert!(!s.legacy_expressions.contains_key("shutdown"));
-        assert!(s.send_status);
         assert_eq!(s.carabiner.port, 17001);
         assert!(s.carabiner.bars);
+    }
+
+    #[test]
+    fn import_onto_keeps_settings_the_blt_format_lacks() {
+        let mut base = Settings {
+            triggers: vec![TriggerConfig::default(); 5],
+            device_name: "Booth".into(),
+            ..Settings::default()
+        };
+        base.expressions.insert("offline".into(), "old()".into());
+        base.legacy_expressions
+            .insert("offline".into(), "(old)".into());
+        base.recorder.folder = Some("/sets".into());
+        base.overlay.enabled = true;
+        base.overlay.template = Some("/overlay.html".into());
+        base.carabiner.host = "10.0.0.9".into();
+        base.metadata_archives.insert(1, "/a.zip".into());
+        let s = import_settings_onto(base, &parse_edn(SAMPLE).unwrap());
+        // Replaced by the file's contents.
+        assert_eq!(s.triggers.len(), 2);
+        assert_eq!(s.triggers[0].comment, "Set chase speed");
+        assert!(!s.expressions.contains_key("offline"));
+        assert!(!s.legacy_expressions.contains_key("offline"));
+        assert!(s.legacy_expressions.contains_key("setup"));
+        assert_eq!(s.carabiner.port, 17001);
+        // Kept from the current settings.
+        assert_eq!(s.device_name, "Booth");
+        assert_eq!(s.recorder.folder.as_deref(), Some(Path::new("/sets")));
+        assert!(s.overlay.enabled);
+        assert_eq!(
+            s.overlay.template.as_deref(),
+            Some(Path::new("/overlay.html"))
+        );
+        assert_eq!(s.carabiner.host, "10.0.0.9");
+        assert_eq!(s.metadata_archives.len(), 1);
+    }
+
+    #[test]
+    fn import_blt_onto_reads_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.blt");
+        fs::write(&path, SAMPLE).unwrap();
+        let base = Settings {
+            device_name: "Booth".into(),
+            ..Settings::default()
+        };
+        let s = import_blt_onto(&path, base).unwrap();
+        assert_eq!(s.triggers.len(), 2);
+        assert_eq!(s.device_name, "Booth");
+        assert_eq!(
+            import_blt(&path).unwrap().device_name,
+            Settings::default().device_name
+        );
     }
 }

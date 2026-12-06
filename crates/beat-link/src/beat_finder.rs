@@ -98,51 +98,81 @@ impl BeatFinder {
             return Ok(());
         }
         let config = self.device_finder.config().clone();
-        let socket = Arc::new(network::bind_udp(SocketAddrV4::new(config.bind_address, config.ports.beat))?);
+        let socket = Arc::new(network::bind_udp(SocketAddrV4::new(
+            config.bind_address,
+            config.ports.beat,
+        ))?);
         if let Err(e) = network::enable_arrival_interface(&socket) {
             log::warn!("Unable to learn which interface beat packets arrive on: {e}");
+        }
+        if let Err(e) = network::enable_arrival_time(&socket) {
+            log::warn!("Unable to learn when beat packets arrive: {e}");
         }
         *guard = Some(socket.clone());
         self.running.store(true, Ordering::SeqCst);
         drop(guard);
         let me = Arc::downgrade(self);
-        thread::Builder::new().name("beat-link BeatFinder receiver".into()).spawn(move || {
-            let mut buffer = [0u8; network::MAX_PACKET_SIZE];
-            loop {
-                let Some(finder) = me.upgrade() else { break };
-                if !finder.is_running() {
-                    break;
-                }
-                match network::recv_from_with_interface(&socket, &mut buffer) {
-                    Ok((len, from, arrival)) => {
-                        if let Some(address) = network::ipv4_of(&from) {
-                            if !finder.raw_packet.is_empty() {
-                                finder.raw_packet.deliver(&network::RawPacket {
-                                    port: util::BEAT_PORT,
-                                    address,
-                                    interface: arrival,
-                                    bytes: buffer[..len].to_vec(),
-                                });
-                            }
-                            let df = &finder.device_finder;
-                            if !df.is_address_ignored(address) && df.accept_arrival(address, arrival) {
-                                finder.handle_packet(&buffer[..len], address);
-                            }
-                        }
-                    }
-                    Err(e) if network::is_timeout(&e) => {}
-                    Err(e) => {
-                        if finder.is_running() {
-                            log::warn!("Problem reading from beat socket, stopping: {e}");
-                            finder.stop();
-                        }
+        thread::Builder::new()
+            .name("beat-link BeatFinder receiver".into())
+            .spawn(move || {
+                network::prioritize_receiver_thread();
+                let mut buffer = [0u8; network::MAX_PACKET_SIZE];
+                loop {
+                    let Some(finder) = me.upgrade() else { break };
+                    if !finder.owns(&socket) {
                         break;
                     }
+                    match network::recv_arrival(&socket, &mut buffer) {
+                        Ok(network::Arrival {
+                            len,
+                            from,
+                            interface: arrival,
+                            time,
+                        }) => {
+                            // We may have been stopped (or restarted) while blocked in recv.
+                            if !finder.owns(&socket) {
+                                break;
+                            }
+                            if let Some(address) = network::ipv4_of(&from) {
+                                if !finder.raw_packet.is_empty() {
+                                    finder.raw_packet.deliver(&network::RawPacket {
+                                        port: util::BEAT_PORT,
+                                        address,
+                                        interface: arrival,
+                                        bytes: buffer[..len].to_vec(),
+                                    });
+                                }
+                                let df = &finder.device_finder;
+                                if !df.is_address_ignored(address)
+                                    && df.accept_arrival(address, arrival)
+                                {
+                                    finder.handle_packet_at(&buffer[..len], address, time);
+                                }
+                            }
+                        }
+                        Err(e) if network::is_timeout(&e) => {}
+                        Err(e) => {
+                            if finder.owns(&socket) {
+                                log::warn!("Problem reading from beat socket, stopping: {e}");
+                                finder.stop();
+                            }
+                            break;
+                        }
+                    }
                 }
-            }
-        })?;
+            })?;
         self.lifecycle.deliver(&true);
         Ok(())
+    }
+
+    /// Whether `socket` is the one the current session listens on. A receiver left
+    /// over from a stopped (or quickly restarted) session uses this to exit instead
+    /// of processing late packets or running alongside the new receiver.
+    fn owns(&self, socket: &Arc<UdpSocket>) -> bool {
+        self.socket
+            .lock()
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, socket))
     }
 
     pub fn stop(&self) {
@@ -161,7 +191,15 @@ impl BeatFinder {
     /// Interpret a packet received on the beat port. Public so that simulated
     /// devices and tests can inject packets.
     pub fn handle_packet(&self, data: &[u8], address: Ipv4Addr) {
-        let Some(kind) = util::validate_header(data, util::BEAT_PORT) else { return };
+        self.handle_packet_at(data, address, None);
+    }
+
+    /// Handle a packet that reached the socket at `arrived` (on the monotonic clock),
+    /// when the kernel reported that; otherwise it is stamped as it is parsed.
+    pub fn handle_packet_at(&self, data: &[u8], address: Ipv4Addr, arrived: Option<u64>) {
+        let Some(kind) = util::validate_header(data, util::BEAT_PORT) else {
+            return;
+        };
         let name = util::read_name(data, 0x0b, 20);
         if self.device_finder.is_device_name_ignored(&name) {
             return;
@@ -169,6 +207,9 @@ impl BeatFinder {
         match kind {
             PacketType::Beat => match Beat::parse(data, address) {
                 Ok(mut beat) => {
+                    if let Some(t) = arrived {
+                        beat.header.timestamp = t;
+                    }
                     if let Some(e) = self.enricher.read().clone() {
                         e(&mut beat);
                     }
@@ -179,7 +220,12 @@ impl BeatFinder {
                 Err(e) => log::debug!("Ignoring beat packet: {e}"),
             },
             PacketType::PrecisePosition => match PrecisePosition::parse(data, address) {
-                Ok(p) => self.precise_position.deliver(&Arc::new(p)),
+                Ok(mut p) => {
+                    if let Some(t) = arrived {
+                        p.header.timestamp = t;
+                    }
+                    self.precise_position.deliver(&Arc::new(p));
+                }
                 Err(e) => log::debug!("Ignoring precise position packet: {e}"),
             },
             PacketType::ChannelsOnAir => {
@@ -198,7 +244,8 @@ impl BeatFinder {
                         }
                     }
                     if name == XDJ_AZ_NAME {
-                        self.last_xdj_az_on_air.store(crate::clock::monotonic_nanos(), Ordering::SeqCst);
+                        self.last_xdj_az_on_air
+                            .store(crate::clock::monotonic_nanos(), Ordering::SeqCst);
                     }
                     self.on_air.deliver(&audible);
                 }
@@ -219,12 +266,14 @@ impl BeatFinder {
             }
             PacketType::MasterHandoffRequest => {
                 if data.len() >= 0x28 {
-                    self.master_handoff.deliver(&MasterHandoff::YieldTo(data[0x21]));
+                    self.master_handoff
+                        .deliver(&MasterHandoff::YieldTo(data[0x21]));
                 }
             }
             PacketType::MasterHandoffResponse => {
                 if data.len() >= 0x2c {
-                    self.master_handoff.deliver(&MasterHandoff::Response(data[0x21], data[0x2b] == 1));
+                    self.master_handoff
+                        .deliver(&MasterHandoff::Response(data[0x21], data[0x2b] == 1));
                 }
             }
             PacketType::FaderStartCommand => {
@@ -240,7 +289,9 @@ impl BeatFinder {
                                 stop.insert(channel);
                             }
                             2 => {}
-                            other => log::warn!("Unrecognized fader start command {other} for channel {channel}"),
+                            other => log::warn!(
+                                "Unrecognized fader start command {other} for channel {channel}"
+                            ),
                         }
                     }
                     self.fader_start.deliver(&FaderStart { start, stop });
@@ -248,5 +299,53 @@ impl BeatFinder {
             }
             other => log::debug!("Ignoring {} packet on beat port", other.name()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{NetworkConfig, Ports};
+    use std::time::{Duration, Instant};
+
+    /// Whether the receiver thread holding the other reference to `socket` exits.
+    fn receiver_exits(socket: &Arc<UdpSocket>) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if Arc::strong_count(socket) == 1 {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn a_quick_restart_retires_the_old_receiver() {
+        let finder = BeatFinder::new(DeviceFinder::new(NetworkConfig {
+            ports: Ports {
+                announcement: 48170,
+                beat: 48171,
+                update: 48172,
+            },
+            bind_address: Ipv4Addr::LOCALHOST,
+            forced_interface: None,
+        }));
+        finder.start().expect("start");
+        let old = finder.socket.lock().clone().expect("socket");
+        assert!(finder.owns(&old));
+        finder.stop();
+        assert!(
+            !finder.owns(&old),
+            "late packets on the old socket are dropped"
+        );
+        finder.start().expect("restart");
+        let new = finder.socket.lock().clone().expect("socket");
+        assert!(finder.owns(&new) && !finder.owns(&old));
+        assert!(
+            receiver_exits(&old),
+            "the old receiver is running alongside the new one"
+        );
+        finder.stop();
     }
 }

@@ -6,9 +6,10 @@
 //!     [--number N | --standard] [--dump FILE]
 //! ```
 //!
-//! `--number N` claims a specific device number and `--standard` the first free
-//! player number (1-6) instead of 7 or above; `--dump FILE` writes every packet
-//! received, one hex line each, for offline analysis.
+//! `--number N` claims a specific device number and `--standard` a free player
+//! number (1-4, highest first) instead of 7 or above, still sending no status;
+//! `--dump FILE` writes every packet received, one hex line each, for offline
+//! analysis.
 //!
 //! It goes online as an ordinary virtual CDJ (device number 7 or above, sending no
 //! status and no commands), then prints the first raw packet of every kind and length
@@ -16,8 +17,8 @@
 //! finally packet counts and rates. Nothing is ever sent to the players other than
 //! the keep-alives every Beat Link program sends.
 
-use beat_link::packets::DeviceUpdate;
 use beat_link::network::RawPacket;
+use beat_link::packets::DeviceUpdate;
 use beat_link::{network, ProDjLink, VirtualCdjSettings};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,7 +32,12 @@ struct StderrLogger {
 
 impl log::Log for StderrLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= if self.verbose { log::Level::Debug } else { log::Level::Info }
+        m.level()
+            <= if self.verbose {
+                log::Level::Debug
+            } else {
+                log::Level::Info
+            }
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
@@ -51,19 +57,36 @@ struct Seen {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn elapsed(start: Instant) -> String {
     format!("{:7.2}s", start.elapsed().as_secs_f64())
 }
 
-fn record(seen: &Mutex<Seen>, start: Instant, number: u8, kind: &'static str, name: &str, bytes: &[u8]) {
+fn record(
+    seen: &Mutex<Seen>,
+    start: Instant,
+    number: u8,
+    kind: &'static str,
+    name: &str,
+    bytes: &[u8],
+) {
     let mut s = seen.lock();
     *s.counts.entry((number, kind)).or_default() += 1;
-    if let std::collections::btree_map::Entry::Vacant(slot) = s.first.entry((number, kind, bytes.len())) {
+    if let std::collections::btree_map::Entry::Vacant(slot) =
+        s.first.entry((number, kind, bytes.len()))
+    {
         let text = hex(bytes);
-        println!("{} first {kind} from #{number} {name} (0x{:x} bytes):\n    {text}", elapsed(start), bytes.len());
+        println!(
+            "{} first {kind} from #{number} {name} (0x{:x} bytes):\n    {text}",
+            elapsed(start),
+            bytes.len()
+        );
         slot.insert(text);
     }
 }
@@ -71,7 +94,14 @@ fn record(seen: &Mutex<Seen>, start: Instant, number: u8, kind: &'static str, na
 fn describe_update(seen: &Mutex<Seen>, start: Instant, update: &DeviceUpdate) {
     match update {
         DeviceUpdate::Cdj(s) => {
-            record(seen, start, s.device_number(), "cdj-status", s.device_name(), &s.header.bytes);
+            record(
+                seen,
+                start,
+                s.device_number(),
+                "cdj-status",
+                s.device_name(),
+                &s.header.bytes,
+            );
             let summary = format!(
                 "playing={} on_air={} master={} synced={} track={}:{:?}:{} bpm={:.2} pitch={:+.2}% beat={} fw={}",
                 s.is_playing(),
@@ -92,12 +122,24 @@ fn describe_update(seen: &Mutex<Seen>, start: Instant, update: &DeviceUpdate) {
                 old.split(" beat=").next() != summary.split(" beat=").next()
             });
             if changed.unwrap_or(true) {
-                println!("{} player #{} {}: {summary}", elapsed(start), s.device_number(), s.device_name());
+                println!(
+                    "{} player #{} {}: {summary}",
+                    elapsed(start),
+                    s.device_number(),
+                    s.device_name()
+                );
                 guard.flags.insert(s.device_number(), summary);
             }
         }
         DeviceUpdate::Mixer(m) => {
-            record(seen, start, m.device_number(), "mixer-status", &m.header.device_name, &m.header.bytes);
+            record(
+                seen,
+                start,
+                m.device_number(),
+                "mixer-status",
+                &m.header.device_name,
+                &m.header.bytes,
+            );
             let mut guard = seen.lock();
             if guard.mixer.get(&m.device_number()) != Some(&m.header.bytes) {
                 println!(
@@ -113,7 +155,9 @@ fn describe_update(seen: &Mutex<Seen>, start: Instant, update: &DeviceUpdate) {
                     m.device_master_is_being_yielded_to(),
                     hex(&m.header.bytes[0x20..])
                 );
-                guard.mixer.insert(m.device_number(), m.header.bytes.clone());
+                guard
+                    .mixer
+                    .insert(m.device_number(), m.header.bytes.clone());
             }
         }
         _ => {}
@@ -129,20 +173,36 @@ fn interface_name(index: u32) -> String {
 }
 
 fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
 }
 
 /// Write every received packet to a file, and report unrecognized packet types.
 fn tap_raw_packets(link: &ProDjLink, start: Instant, dump: Option<&str>) {
-    let file = dump.map(|path| Arc::new(Mutex::new(std::fs::File::create(path).expect("create dump file"))));
+    let file = dump.map(|path| {
+        Arc::new(Mutex::new(
+            std::fs::File::create(path).expect("create dump file"),
+        ))
+    });
     let unknown: Arc<Mutex<BTreeSet<(u16, u8, usize)>>> = Arc::default();
     let tap = move |p: &RawPacket| {
         if let Some(f) = &file {
-            let _ = writeln!(f.lock(), "{:.4} {} {} {}", start.elapsed().as_secs_f64(), p.port, p.address, hex(&p.bytes));
+            let _ = writeln!(
+                f.lock(),
+                "{:.4} {} {} {}",
+                start.elapsed().as_secs_f64(),
+                p.port,
+                p.address,
+                hex(&p.bytes)
+            );
         }
         if p.bytes.len() > 0x0a
             && beat_link::util::validate_header(&p.bytes, p.port).is_none()
-            && unknown.lock().insert((p.port, p.bytes[0x0a], p.bytes.len()))
+            && unknown
+                .lock()
+                .insert((p.port, p.bytes[0x0a], p.bytes.len()))
         {
             println!(
                 "{} unrecognized packet type 0x{:02x} on port {} from {} (0x{:x} bytes):\n    {}",
@@ -167,7 +227,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let verbose = args.iter().any(|a| a == "--verbose");
     let seconds: u64 = args.iter().find_map(|a| a.parse().ok()).unwrap_or(30);
-    let number: u8 = option_value(&args, "--number").and_then(|n| n.parse().ok()).unwrap_or(0);
+    let number: u8 = option_value(&args, "--number")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
     let standard = args.iter().any(|a| a == "--standard");
     let logger: &'static StderrLogger = Box::leak(Box::new(StderrLogger { verbose }));
     log::set_logger(logger).expect("logger");
@@ -192,16 +254,40 @@ fn main() {
             .into_iter()
             .map(interface_name)
             .collect();
-        println!("{} found {a:?} heard on {heard_on:?}\n    keep-alive: {}", elapsed(start), hex(&a.bytes));
+        println!(
+            "{} found {a:?} heard on {heard_on:?}\n    keep-alive: {}",
+            elapsed(start),
+            hex(&a.bytes)
+        );
     });
-    link.device_finder.device_lost.add(move |a| println!("{} lost {a:?}", elapsed(start)));
+    link.device_finder
+        .device_lost
+        .add(move |a| println!("{} lost {a:?}", elapsed(start)));
     let s = seen.clone();
-    link.virtual_cdj.update.add(move |u| describe_update(&s, start, u));
+    link.virtual_cdj
+        .update
+        .add(move |u| describe_update(&s, start, u));
     let s = seen.clone();
-    link.beat_finder.beat.add(move |b| record(&s, start, b.device_number(), "beat", b.device_name(), &b.header.bytes));
+    link.beat_finder.beat.add(move |b| {
+        record(
+            &s,
+            start,
+            b.device_number(),
+            "beat",
+            b.device_name(),
+            &b.header.bytes,
+        )
+    });
     let s = seen.clone();
     link.beat_finder.precise_position.add(move |p| {
-        record(&s, start, p.device_number(), "precise-position", &p.header.device_name, &p.header.bytes)
+        record(
+            &s,
+            start,
+            p.device_number(),
+            "precise-position",
+            &p.header.device_name,
+            &p.header.bytes,
+        )
     });
     let last_on_air: Arc<Mutex<Option<BTreeSet<u8>>>> = Arc::default();
     link.beat_finder.on_air.add(move |channels| {
@@ -229,7 +315,12 @@ fn main() {
         }
     });
     link.virtual_cdj.master_changed.add(move |m| {
-        println!("{} tempo master is now {:?}", elapsed(start), m.as_ref().map(|u| (u.device_number(), u.device_name().to_string())))
+        println!(
+            "{} tempo master is now {:?}",
+            elapsed(start),
+            m.as_ref()
+                .map(|u| (u.device_number(), u.device_name().to_string()))
+        )
     });
 
     let settings = VirtualCdjSettings {
@@ -254,7 +345,10 @@ fn main() {
 
     println!("\nPacket counts over {seconds} s:");
     for ((number, kind), count) in &seen.lock().counts {
-        println!("    #{number:<3} {kind:<17} {count:>6}  ({:.1}/s)", *count as f64 / seconds as f64);
+        println!(
+            "    #{number:<3} {kind:<17} {count:>6}  ({:.1}/s)",
+            *count as f64 / seconds as f64
+        );
     }
     let unreachable = link.virtual_cdj.find_unreachable_players();
     if !unreachable.is_empty() {

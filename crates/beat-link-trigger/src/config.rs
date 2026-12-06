@@ -12,11 +12,15 @@ use std::path::{Path, PathBuf};
 pub const TRIGGER_FILE_EXTENSION: &str = "bltj";
 
 /// Which player(s) a trigger watches. Serialized as the original numbers:
-/// -1 is Any Player, 0 is the Master Player, otherwise a player number.
+/// -1 is Any Player, 0 is the Master Player, otherwise a player number; -2 (new
+/// in this version) is Each Player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "i8", into = "i8")]
 pub enum PlayerChoice {
+    /// The one player that best matches (enabled and playing), as in the original.
     Any,
+    /// Every player separately: each can activate the trigger on its own.
+    Each,
     Master,
     Player(u8),
 }
@@ -24,6 +28,7 @@ pub enum PlayerChoice {
 impl From<i8> for PlayerChoice {
     fn from(n: i8) -> Self {
         match n {
+            -2 => PlayerChoice::Each,
             n if n < 0 => PlayerChoice::Any,
             0 => PlayerChoice::Master,
             n => PlayerChoice::Player(n as u8),
@@ -35,6 +40,7 @@ impl From<PlayerChoice> for i8 {
     fn from(p: PlayerChoice) -> i8 {
         match p {
             PlayerChoice::Any => -1,
+            PlayerChoice::Each => -2,
             PlayerChoice::Master => 0,
             PlayerChoice::Player(n) => n as i8,
         }
@@ -45,6 +51,7 @@ impl std::fmt::Display for PlayerChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PlayerChoice::Any => write!(f, "Any Player"),
+            PlayerChoice::Each => write!(f, "Each Player"),
             PlayerChoice::Master => write!(f, "Master Player"),
             PlayerChoice::Player(n) => write!(f, "Player {n}"),
         }
@@ -54,7 +61,7 @@ impl std::fmt::Display for PlayerChoice {
 impl PlayerChoice {
     /// The choices offered in the Watch menu.
     pub fn choices() -> Vec<PlayerChoice> {
-        let mut v = vec![PlayerChoice::Any, PlayerChoice::Master];
+        let mut v = vec![PlayerChoice::Any, PlayerChoice::Each, PlayerChoice::Master];
         v.extend((1..=6).map(PlayerChoice::Player));
         v
     }
@@ -73,7 +80,13 @@ pub enum MessageKind {
 }
 
 impl MessageKind {
-    pub const ALL: [MessageKind; 5] = [MessageKind::Note, MessageKind::Cc, MessageKind::Clock, MessageKind::Link, MessageKind::Custom];
+    pub const ALL: [MessageKind; 5] = [
+        MessageKind::Note,
+        MessageKind::Cc,
+        MessageKind::Clock,
+        MessageKind::Link,
+        MessageKind::Custom,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             MessageKind::Note => "Note",
@@ -100,7 +113,12 @@ pub enum EnabledMode {
 }
 
 impl EnabledMode {
-    pub const ALL: [EnabledMode; 4] = [EnabledMode::Never, EnabledMode::OnAir, EnabledMode::Custom, EnabledMode::Always];
+    pub const ALL: [EnabledMode; 4] = [
+        EnabledMode::Never,
+        EnabledMode::OnAir,
+        EnabledMode::Custom,
+        EnabledMode::Always,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             EnabledMode::Never => "Never",
@@ -136,7 +154,12 @@ fn new_uuid() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let mut h = RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
     let a = h.finish();
     let mut h2 = RandomState::new().build_hasher();
     h2.write_u64(a);
@@ -184,6 +207,16 @@ pub struct TriggerConfig {
     /// Clojure expressions imported from a Java-era file, kept for reference.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_expressions: BTreeMap<String, String>,
+    /// What the trigger responds to (see [`crate::rules`]).
+    #[serde(default)]
+    pub event: crate::rules::TriggerEvent,
+    /// What must be true for the trigger to fire, besides being switched on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<crate::rules::Condition>,
+    /// What the trigger does. Classic triggers keep these in `message` and the
+    /// fields after it until [`crate::rules::normalize`] moves them here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<crate::rules::Action>,
 }
 
 fn default_players() -> PlayerChoice {
@@ -208,6 +241,9 @@ impl Default for TriggerConfig {
             start_stop: false,
             expressions: BTreeMap::new(),
             legacy_expressions: BTreeMap::new(),
+            event: crate::rules::TriggerEvent::Playing,
+            conditions: Vec::new(),
+            actions: Vec::new(),
         }
     }
 }
@@ -238,7 +274,12 @@ pub enum SyncMode {
 }
 
 impl SyncMode {
-    pub const ALL: [SyncMode; 4] = [SyncMode::Off, SyncMode::Manual, SyncMode::Passive, SyncMode::Full];
+    pub const ALL: [SyncMode; 4] = [
+        SyncMode::Off,
+        SyncMode::Manual,
+        SyncMode::Passive,
+        SyncMode::Full,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             SyncMode::Off => "Off",
@@ -261,7 +302,13 @@ pub struct CarabinerConfig {
 
 impl Default for CarabinerConfig {
     fn default() -> Self {
-        CarabinerConfig { host: "127.0.0.1".into(), port: 17000, latency_ms: 1, sync_mode: SyncMode::Off, bars: false }
+        CarabinerConfig {
+            host: "127.0.0.1".into(),
+            port: 17000,
+            latency_ms: 1,
+            sync_mode: SyncMode::Off,
+            bars: false,
+        }
     }
 }
 
@@ -278,7 +325,12 @@ pub struct OverlayConfig {
 
 impl Default for OverlayConfig {
     fn default() -> Self {
-        OverlayConfig { enabled: false, port: 17081, template: None, public_folder: None }
+        OverlayConfig {
+            enabled: false,
+            port: 17081,
+            template: None,
+            public_folder: None,
+        }
     }
 }
 
@@ -297,7 +349,72 @@ pub struct PlaylistConfig {
 
 impl Default for PlaylistConfig {
     fn default() -> Self {
-        PlaylistConfig { enabled: false, file: None, min_play_seconds: 10, master_only: false, append: false }
+        PlaylistConfig {
+            enabled: false,
+            file: None,
+            min_play_seconds: 10,
+            master_only: false,
+            append: false,
+        }
+    }
+}
+
+/// Which player's screen the CDJ Screens window copies for a deck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DisplayStyle {
+    /// The CDJ-2000NXS2's 800×480 screen.
+    Nxs2,
+    /// The CDJ-3000's (and 3000X's) 1280×720 screen.
+    #[default]
+    Cdj3000,
+}
+
+impl DisplayStyle {
+    /// Every layout we can draw, in the order the menus list them.
+    pub const ALL: [DisplayStyle; 2] = [DisplayStyle::Nxs2, DisplayStyle::Cdj3000];
+
+    /// The model name shown in menus and on the housing.
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayStyle::Nxs2 => "CDJ-2000NXS2",
+            DisplayStyle::Cdj3000 => "CDJ-3000",
+        }
+    }
+
+    /// The layout a connected player would show: a CDJ-3000's for 3000s and
+    /// virtual decks, a CDJ-2000NXS2's for everything else.
+    pub fn for_player(name: &str, is_virtual: bool) -> Self {
+        if is_virtual || name.contains("3000") {
+            DisplayStyle::Cdj3000
+        } else {
+            DisplayStyle::Nxs2
+        }
+    }
+}
+
+/// Light or dark interface. The GUI follows the system setting unless one is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
+
+    fn is_system(&self) -> bool {
+        *self == Appearance::System
     }
 }
 
@@ -312,34 +429,59 @@ pub struct Settings {
     pub expressions: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_expressions: BTreeMap<String, String>,
-    /// Pose as a real player (1-4) and send status packets.
-    pub send_status: bool,
     /// The name the virtual CDJ announces.
     pub device_name: String,
     pub carabiner: CarabinerConfig,
     pub overlay: OverlayConfig,
     pub playlist: PlaylistConfig,
+    /// Set recording (audio plus a Markdown tracklist).
+    pub recorder: crate::recorder::RecorderConfig,
     /// Show files to open at startup.
     pub shows: Vec<PathBuf>,
     /// Metadata archives to attach to Opus Quad USB slots (1-3) at startup.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata_archives: BTreeMap<u8, PathBuf>,
+    /// Named "My Settings" presets that can be sent to players.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub player_presets: BTreeMap<String, beat_link::player_settings::PlayerSettings>,
+    /// The WAVEFORM COLOR chosen for a player number, where it differs from what
+    /// the model suggests (players don't report the setting).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub waveform_styles: BTreeMap<u8, beat_link::data::WaveformStyle>,
+    /// The screen layout chosen for a player number, where it differs from what
+    /// its model suggests (so a 3000 can be drawn as an NXS2, and vice versa).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub display_styles: BTreeMap<u8, DisplayStyle>,
+    /// Light or dark GUI; by default, whatever the system uses.
+    #[serde(skip_serializing_if = "Appearance::is_system")]
+    pub appearance: Appearance,
+    /// DVS / Performance mode: this computer plays the audio so needle search works.
+    #[cfg(feature = "dvs")]
+    #[serde(default, skip_serializing_if = "crate::dvs::DvsConfig::is_default")]
+    pub dvs: crate::dvs::DvsConfig,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             beat_link_trigger_version: crate::VERSION.into(),
-            triggers: vec![TriggerConfig::default()],
+            // None: a new user starts on the Triggers page's recipes.
+            triggers: Vec::new(),
             expressions: BTreeMap::new(),
             legacy_expressions: BTreeMap::new(),
-            send_status: false,
             device_name: "BeatLinkTrigger".into(),
             carabiner: CarabinerConfig::default(),
             overlay: OverlayConfig::default(),
             playlist: PlaylistConfig::default(),
+            recorder: crate::recorder::RecorderConfig::default(),
             shows: Vec::new(),
             metadata_archives: BTreeMap::new(),
+            player_presets: BTreeMap::new(),
+            waveform_styles: BTreeMap::new(),
+            display_styles: BTreeMap::new(),
+            appearance: Appearance::System,
+            #[cfg(feature = "dvs")]
+            dvs: crate::dvs::DvsConfig::default(),
         }
     }
 }
@@ -362,14 +504,26 @@ impl Settings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, path)
+        write_atomically(path, text.as_bytes())
     }
 
     pub fn global_expression(&self, kind: &str) -> &str {
         self.expressions.get(kind).map(String::as_str).unwrap_or("")
     }
+}
+
+/// Write `contents` to a temporary file next to `path`, flush it to disk, then
+/// rename it over `path`: after a crash or power loss the file holds either the old
+/// contents or the new ones, never a truncated or empty file.
+pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
 }
 
 /// Where the application keeps its preferences and logs.
@@ -396,16 +550,26 @@ pub fn database_key_path() -> PathBuf {
 
 /// The Device Library Plus database key from the environment or the key file, if any.
 pub fn load_database_key() -> Option<String> {
-    std::env::var(DATABASE_KEY_ENV)
-        .ok()
-        .or_else(|| fs::read_to_string(database_key_path()).ok())
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
+    read_key(DATABASE_KEY_ENV, &database_key_path())
 }
 
 /// Store (or with `None`, forget) the Device Library Plus database key.
 pub fn store_database_key(key: Option<&str>) -> io::Result<()> {
-    let path = database_key_path();
+    write_key(&database_key_path(), key)
+}
+
+/// A key from an environment variable, or failing that from a key file.
+pub fn read_key(env: &str, path: &std::path::Path) -> Option<String> {
+    std::env::var(env)
+        .ok()
+        .or_else(|| fs::read_to_string(path).ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+/// Write a key file readable only by the current user (on Unix), or with `None`,
+/// remove it.
+pub fn write_key(path: &std::path::Path, key: Option<&str>) -> io::Result<()> {
     match key.map(str::trim).filter(|k| !k.is_empty()) {
         Some(key) => {
             if let Some(parent) = path.parent() {
@@ -419,9 +583,9 @@ pub fn store_database_key(key: Option<&str>) -> io::Result<()> {
                 options.mode(0o600);
             }
             use std::io::Write;
-            options.open(&path)?.write_all(key.as_bytes())
+            options.open(path)?.write_all(key.as_bytes())
         }
-        None => match fs::remove_file(&path) {
+        None => match fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         },
@@ -433,12 +597,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appearance_follows_the_system_unless_chosen() {
+        let settings = Settings::default();
+        assert_eq!(settings.appearance, Appearance::System);
+        // Left out of the file until something else is chosen.
+        assert!(!serde_json::to_string(&settings)
+            .unwrap()
+            .contains("appearance"));
+        let light = Settings {
+            appearance: Appearance::Light,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&light).unwrap();
+        assert!(text.contains(r#""appearance":"light""#));
+        assert_eq!(
+            serde_json::from_str::<Settings>(&text).unwrap().appearance,
+            Appearance::Light
+        );
+    }
+
+    #[test]
     fn round_trip_json() {
         let mut s = Settings::default();
+        s.triggers.push(TriggerConfig::default());
         s.triggers[0].players = PlayerChoice::Player(3);
         s.triggers[0].message = MessageKind::Cc;
         s.triggers[0].enabled = EnabledMode::OnAir;
-        s.triggers[0].expressions.insert("activation".into(), "log_info(\"hi\")".into());
+        s.triggers[0]
+            .expressions
+            .insert("activation".into(), "log_info(\"hi\")".into());
         let text = serde_json::to_string(&s).unwrap();
         assert!(text.contains("\"players\":3"));
         assert!(text.contains("\"message\":\"CC\""));
@@ -453,5 +640,87 @@ mod tests {
         assert_eq!(s.triggers[0].note, 127);
         assert_eq!(s.triggers[0].players, PlayerChoice::Any);
         assert_eq!(s.carabiner.port, 17000);
+        assert!(s.player_presets.is_empty());
+        assert!(s.waveform_styles.is_empty());
+        assert!(s.display_styles.is_empty());
+    }
+
+    #[test]
+    fn ignores_the_old_real_player_number_option() {
+        // Files saved before BLT always acted as a player have this option; it is ignored.
+        let s: Settings =
+            serde_json::from_str(r#"{"send-status":false,"device-name":"Booth"}"#).unwrap();
+        assert_eq!(s.device_name, "Booth");
+        assert!(!serde_json::to_string(&s).unwrap().contains("send-status"));
+    }
+
+    #[test]
+    fn waveform_styles_round_trip_and_are_omitted_when_empty() {
+        use beat_link::data::WaveformStyle;
+        let mut s = Settings::default();
+        assert!(!serde_json::to_string(&s)
+            .unwrap()
+            .contains("waveform-styles"));
+        s.waveform_styles.insert(2, WaveformStyle::Rgb);
+        s.waveform_styles.insert(3, WaveformStyle::ThreeBand);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(
+            text.contains("\"waveform-styles\":{\"2\":\"Rgb\",\"3\":\"ThreeBand\"}"),
+            "{text}"
+        );
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn display_styles_round_trip_and_are_omitted_when_empty() {
+        let mut s = Settings::default();
+        assert!(!serde_json::to_string(&s)
+            .unwrap()
+            .contains("display-styles"));
+        s.display_styles.insert(1, DisplayStyle::Cdj3000);
+        s.display_styles.insert(4, DisplayStyle::Nxs2);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(
+            text.contains("\"display-styles\":{\"1\":\"Cdj3000\",\"4\":\"Nxs2\"}"),
+            "{text}"
+        );
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn display_style_follows_the_player_model() {
+        assert_eq!(
+            DisplayStyle::for_player("CDJ-3000", false),
+            DisplayStyle::Cdj3000
+        );
+        assert_eq!(
+            DisplayStyle::for_player("CDJ-3000X", false),
+            DisplayStyle::Cdj3000
+        );
+        assert_eq!(
+            DisplayStyle::for_player("CDJ-2000NXS2", false),
+            DisplayStyle::Nxs2
+        );
+        assert_eq!(
+            DisplayStyle::for_player("Simulated CDJ", true),
+            DisplayStyle::Cdj3000
+        );
+    }
+
+    #[test]
+    fn player_presets_round_trip_and_are_omitted_when_empty() {
+        let mut s = Settings::default();
+        assert!(!serde_json::to_string(&s)
+            .unwrap()
+            .contains("player-presets"));
+        let mut booth = beat_link::player_settings::PlayerSettings::default();
+        assert!(booth.set("jog-mode", "CDJ"));
+        s.player_presets.insert("Booth".into(), booth);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"player-presets\""));
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
     }
 }
