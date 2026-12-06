@@ -183,10 +183,13 @@ impl Carabiner {
                         }
                     }
                 }
+                // A reconnect may already have replaced this connection; tearing
+                // down state then would kill the new one, so only clean up our own.
                 if let Some(c) = w.upgrade() {
-                    c.cleanup_connection();
-                    c.disconnected.deliver(&unexpected);
-                    c.publish();
+                    if c.cleanup_connection_owned_by(Some(&running)) {
+                        c.disconnected.deliver(&unexpected);
+                        c.publish();
+                    }
                 }
             })?;
         self.send("version")?;
@@ -197,8 +200,19 @@ impl Carabiner {
     }
 
     fn cleanup_connection(&self) {
+        self.cleanup_connection_owned_by(None);
+    }
+
+    /// Tear down the connection. With `owner`, only if that reader still owns it (or
+    /// it was already torn down); returns whether the cleanup happened.
+    fn cleanup_connection_owned_by(&self, owner: Option<&Arc<AtomicBool>>) -> bool {
         let listeners = {
             let mut inner = self.inner.lock();
+            if let (Some(owner), Some(current)) = (owner, inner.running.as_ref()) {
+                if !Arc::ptr_eq(owner, current) {
+                    return false;
+                }
+            }
             inner.stream = None;
             inner.state.connected = false;
             inner.state.sync_mode = SyncMode::Off;
@@ -213,6 +227,7 @@ impl Carabiner {
             self.virtual_cdj.tempo_changed.remove(id);
             self.virtual_cdj.master_beat.remove(id);
         }
+        true
     }
 
     /// Disconnect from Carabiner.
@@ -575,6 +590,28 @@ mod tests {
     use beat_link::network::NetworkConfig;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_stale_reader_leaves_a_newer_connection_alone() {
+        let link = beat_link::ProDjLink::new(NetworkConfig::default());
+        let carabiner = Carabiner::new(link.virtual_cdj.clone(), &link.beat_finder);
+        let old_reader = Arc::new(AtomicBool::new(false));
+        let new_reader = Arc::new(AtomicBool::new(true));
+        {
+            let mut inner = carabiner.inner.lock();
+            inner.state.connected = true;
+            inner.running = Some(new_reader.clone());
+        }
+        assert!(!carabiner.cleanup_connection_owned_by(Some(&old_reader)));
+        assert!(carabiner.is_connected());
+        assert!(new_reader.load(Ordering::SeqCst), "the new reader keeps running");
+
+        assert!(carabiner.cleanup_connection_owned_by(Some(&new_reader)));
+        assert!(!carabiner.is_connected());
+        assert!(!new_reader.load(Ordering::SeqCst));
+        // Once torn down (as disconnect() does), the exiting reader may clean up again.
+        assert!(carabiner.cleanup_connection_owned_by(Some(&old_reader)));
+    }
 
     #[test]
     fn talks_to_a_fake_carabiner() {

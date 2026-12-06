@@ -716,7 +716,7 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
               args: Array|
               -> Result<(), Box<EvalAltResult>> {
             o.osc
-                .send(host, port as u16, address, &args)
+                .send(host, script_port(port)?, address, &args)
                 .map_err(|e| e.into())
         },
     );
@@ -725,7 +725,7 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
         "osc_send",
         move |host: &str, port: i64, address: &str| -> Result<(), Box<EvalAltResult>> {
             o.osc
-                .send(host, port as u16, address, &[])
+                .send(host, script_port(port)?, address, &[])
                 .map_err(|e| e.into())
         },
     );
@@ -743,7 +743,7 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
                 vec![arg]
             };
             o.osc
-                .send(host, port as u16, address, &args)
+                .send(host, script_port(port)?, address, &args)
                 .map_err(|e| e.into())
         },
     );
@@ -753,7 +753,7 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
         "udp_send",
         |host: &str, port: i64, text: &str| -> Result<(), Box<EvalAltResult>> {
             let s = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-            s.send_to(text.as_bytes(), (host, port as u16))
+            s.send_to(text.as_bytes(), (host, script_port(port)?))
                 .map_err(|e| e.to_string())?;
             Ok(())
         },
@@ -763,7 +763,7 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
         |host: &str, port: i64, text: &str| -> Result<(), Box<EvalAltResult>> {
             use std::io::Write;
             let mut s =
-                std::net::TcpStream::connect((host, port as u16)).map_err(|e| e.to_string())?;
+                std::net::TcpStream::connect((host, script_port(port)?)).map_err(|e| e.to_string())?;
             s.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
             Ok(())
         },
@@ -869,7 +869,9 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
     );
     let o = outputs.clone();
     engine.register_fn("playback_time", move |player: i64| -> Dynamic {
-        o.query_time(player as u8)
+        u8::try_from(player)
+            .ok()
+            .and_then(|player| o.query_time(player))
             .map(Dynamic::from)
             .unwrap_or(Dynamic::UNIT)
     });
@@ -886,8 +888,21 @@ fn register_library(engine: &mut Engine, outputs: Arc<Outputs>) {
     });
 }
 
+/// A port number from a script, refusing values that would wrap to another port.
+fn script_port(port: i64) -> Result<u16, Box<EvalAltResult>> {
+    u16::try_from(port).map_err(|_| format!("port {port} is not between 0 and 65535").into())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn script_ports_out_of_range_are_refused_instead_of_wrapping() {
+        assert_eq!(super::script_port(8000).unwrap(), 8000);
+        assert_eq!(super::script_port(65535).unwrap(), 65535);
+        assert!(super::script_port(65536).is_err());
+        assert!(super::script_port(-1).is_err());
+    }
+
     use super::*;
     use beat_link::packets::{CdjStatusBuilder, TrackType};
 
