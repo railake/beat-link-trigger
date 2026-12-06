@@ -13,9 +13,11 @@ name = "beat-link-trigger"
 path = "src/main.rs"
 
 [features]
-default = ["gui", "midi"]
+default = ["gui", "midi", "dvs"]
 gui = ["dep:eframe"]
 midi = ["dep:midir"]
+# Audio input for DVS (timecode vinyl) control.
+dvs = ["dep:cpal"]
 
 [dependencies]
 beat-link.workspace = true
@@ -36,6 +38,7 @@ tiny_http = "0.12"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 eframe = { version = "0.31", optional = true }
 midir = { version = "0.10", optional = true }
+cpal = { version = "0.15", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

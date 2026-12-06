@@ -324,6 +324,9 @@ pub struct Settings {
     /// Metadata archives to attach to Opus Quad USB slots (1-3) at startup.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata_archives: BTreeMap<u8, PathBuf>,
+    /// Timecode vinyl (DVS) control.
+    #[serde(skip_serializing_if = "crate::dvs::DvsConfig::is_default")]
+    pub dvs: crate::dvs::DvsConfig,
 }
 
 impl Default for Settings {
@@ -340,6 +343,7 @@ impl Default for Settings {
             playlist: PlaylistConfig::default(),
             shows: Vec::new(),
             metadata_archives: BTreeMap::new(),
+            dvs: crate::dvs::DvsConfig::default(),
         }
     }
 }

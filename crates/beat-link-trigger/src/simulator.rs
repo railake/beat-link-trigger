@@ -126,13 +126,16 @@ pub struct SimulatedPlayer {
     pub synced: bool,
     pub pitch_percent: f64,
     pub position_ms: f64,
+    /// Set while something else (such as a DVS turntable) moves this player, so the
+    /// simulator reports its position without advancing it.
+    pub externally_driven: bool,
     last_beat: Option<i64>,
     packet_number: u32,
 }
 
 impl SimulatedPlayer {
     pub fn new(number: u8) -> Self {
-        SimulatedPlayer { number, track: None, playing: false, on_air: true, master: false, synced: false, pitch_percent: 0.0, position_ms: 0.0, last_beat: None, packet_number: 0 }
+        SimulatedPlayer { number, track: None, playing: false, on_air: true, master: false, synced: false, pitch_percent: 0.0, position_ms: 0.0, externally_driven: false, last_beat: None, packet_number: 0 }
     }
 
     pub fn track_data(&self) -> Option<Arc<TrackData>> {
@@ -248,12 +251,15 @@ impl Simulator {
         {
             let mut players = self.players.lock();
             for p in players.values_mut() {
-                if p.playing && p.track.is_some() {
-                    p.position_ms += elapsed_ms * pitch_to_multiplier(percentage_to_pitch(p.pitch_percent));
-                    let duration = p.track_data().and_then(|t| t.metadata.as_ref().map(|m| f64::from(m.duration) * 1000.0)).unwrap_or(0.0);
-                    if p.position_ms >= duration {
-                        p.position_ms = duration;
-                        p.playing = false;
+                let driven = p.externally_driven && p.track.is_some();
+                if (p.playing || driven) && p.track.is_some() {
+                    if !driven {
+                        p.position_ms += elapsed_ms * pitch_to_multiplier(percentage_to_pitch(p.pitch_percent));
+                        let duration = p.track_data().and_then(|t| t.metadata.as_ref().map(|m| f64::from(m.duration) * 1000.0)).unwrap_or(0.0);
+                        if p.position_ms >= duration {
+                            p.position_ms = duration;
+                            p.playing = false;
+                        }
                     }
                     let beat = p.beat();
                     if beat != p.last_beat {
@@ -295,7 +301,7 @@ impl Simulator {
         let was_master = players.get(&n).map(|p| p.master).unwrap_or(false);
         if let Some(p) = players.get_mut(&n) {
             f(p);
-            p.last_beat = if p.playing { p.last_beat } else { None };
+            p.last_beat = if p.playing || p.externally_driven { p.last_beat } else { None };
         }
         if !was_master && players.get(&n).map(|p| p.master).unwrap_or(false) {
             for (k, p) in players.iter_mut() {

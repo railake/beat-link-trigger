@@ -358,6 +358,8 @@ pub struct VirtualCdj {
     pub master_beat: ListenerSet<Arc<Beat>>,
     /// Lifecycle: `true` on start, `false` on stop.
     pub lifecycle: ListenerSet<bool>,
+    /// Called with every packet received on the status (update) port.
+    pub raw_packet: ListenerSet<network::RawPacket>,
 }
 
 impl VirtualCdj {
@@ -405,6 +407,7 @@ impl VirtualCdj {
             tempo_changed: ListenerSet::new(),
             master_beat: ListenerSet::new(),
             lifecycle: ListenerSet::new(),
+            raw_packet: ListenerSet::new(),
         });
         vcdj.set_device_name("beat-link");
         vcdj.wire_listeners();
@@ -610,30 +613,13 @@ impl VirtualCdj {
             thread::sleep(Duration::from_millis(100));
         }
         let devices = self.device_finder.current_devices();
-        let Some(a_device) = devices.first() else {
+        if devices.is_empty() {
             log::warn!("No DJ Link devices found, giving up");
             return Err(VirtualCdjError::NoDevices);
-        };
+        }
         let (interface, matching) = match &self.device_finder.config().forced_interface {
             Some(forced) => (forced.clone(), vec![forced.interface_name.clone()]),
-            None => {
-                let matches = network::matching_addresses(a_device.address);
-                let Some(first) = matches.first().cloned() else {
-                    log::warn!("Unable to find network interface to communicate with {a_device:?}, giving up.");
-                    for line in network::describe_interfaces() {
-                        log::warn!("  {line}");
-                    }
-                    return Err(VirtualCdjError::NoMatchingInterface(a_device.address));
-                };
-                let names: Vec<String> = matches.iter().map(|m| m.interface_name.clone()).collect();
-                let unique: HashSet<&String> = names.iter().collect();
-                if unique.len() > 1 {
-                    log::warn!(
-                        "Multiple network interfaces see the DJ Link network ({names:?}); this will likely cause duplicate packets."
-                    );
-                }
-                (first, names)
-            }
+            None => self.choose_interface(&devices)?,
         };
         log::info!("Using interface {} with address {}", interface.interface_name, interface.address);
         let mode = if devices.iter().any(|d| d.is_opus_quad()) {
@@ -655,22 +641,24 @@ impl VirtualCdj {
             *ka = REKORDBOX_KEEP_ALIVE_TEMPLATE;
             let mut lr = self.lighting_request.lock();
             *lr = lighting_request_packet();
-            if let Some(mac) = interface.hardware_address {
-                lr[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&mac);
-            }
+            lr[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&interface.announced_hardware_address());
             lr[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4].copy_from_slice(&interface.address.octets());
         }
         {
             let mut ka = self.keep_alive.lock();
-            if let Some(mac) = interface.hardware_address {
-                ka[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&mac);
-            }
+            ka[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&interface.announced_hardware_address());
             ka[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4].copy_from_slice(&interface.address.octets());
         }
         let socket = Arc::new(network::bind_udp(SocketAddrV4::new(
             interface.address,
             self.device_finder.config().ports.update,
         ))?);
+        // Make sure our broadcasts leave through the DJ Link interface even when other
+        // interfaces share its subnet (as every link-local interface does).
+        if let Err(e) = network::pin_to_interface(&socket, &interface) {
+            log::warn!("Unable to pin the virtual CDJ socket to {}: {e}", interface.interface_name);
+        }
+        self.device_finder.set_preferred_interface(interface.resolved_index());
         self.device_finder.add_ignored_address(interface.address);
         if mode == CompatibilityMode::OpusLighting {
             // Our own broadcasts come back to us from the broadcast address.
@@ -685,6 +673,7 @@ impl VirtualCdj {
         };
         if !claimed {
             log::warn!("Unable to allocate a device number for the Virtual CDJ, giving up.");
+            self.device_finder.set_preferred_interface(None);
             self.device_finder.remove_ignored_address(interface.address);
             if mode == CompatibilityMode::OpusLighting {
                 self.device_finder.remove_ignored_address(interface.broadcast);
@@ -702,7 +691,7 @@ impl VirtualCdj {
         let w = Arc::downgrade(&me);
         let rsock = socket.clone();
         thread::Builder::new().name("beat-link VirtualCdj status receiver".into()).spawn(move || {
-            let mut buffer = [0u8; 1024];
+            let mut buffer = [0u8; network::MAX_PACKET_SIZE];
             loop {
                 let Some(v) = w.upgrade() else { break };
                 if !v.running.load(Ordering::SeqCst) || !v.is_same_socket(&rsock) {
@@ -711,6 +700,14 @@ impl VirtualCdj {
                 match rsock.recv_from(&mut buffer) {
                     Ok((len, from)) => {
                         if let Some(addr) = network::ipv4_of(&from) {
+                            if !v.raw_packet.is_empty() {
+                                v.raw_packet.deliver(&network::RawPacket {
+                                    port: util::UPDATE_PORT,
+                                    address: addr,
+                                    interface: v.device_finder.preferred_interface(),
+                                    bytes: buffer[..len].to_vec(),
+                                });
+                            }
                             if Some(addr) != v.local_address() {
                                 if let Some(update) = v.build_update(&buffer[..len], addr) {
                                     v.process_update(update);
@@ -759,6 +756,34 @@ impl VirtualCdj {
         Ok(())
     }
 
+    /// Pick the local interface that is really on the DJ Link network, preferring the
+    /// one the devices are heard on over a mere subnet match.
+    fn choose_interface(&self, devices: &[DeviceAnnouncement]) -> Result<(InterfaceAddress, Vec<String>), VirtualCdjError> {
+        let addresses: Vec<Ipv4Addr> = devices.iter().map(|d| d.address).collect();
+        let heard = self.device_finder.devices_heard_per_interface();
+        let Some(choice) = network::choose_interface(&network::interface_addresses(), &addresses, &heard) else {
+            log::warn!("Unable to find network interface to communicate with {:?}, giving up.", devices[0]);
+            for line in network::describe_interfaces() {
+                log::warn!("  {line}");
+            }
+            return Err(VirtualCdjError::NoMatchingInterface(addresses[0]));
+        };
+        if !choice.ignored.is_empty() {
+            log::info!(
+                "Not using {:?}: they share the DJ Link subnet, but no DJ Link packets arrive on them.",
+                choice.ignored
+            );
+        }
+        if choice.receiving.len() > 1 {
+            log::warn!(
+                "DJ Link packets arrive on multiple network interfaces ({:?}); using {} and ignoring duplicate copies from the others.",
+                choice.receiving,
+                choice.chosen.interface_name
+            );
+        }
+        Ok((choice.chosen, choice.receiving))
+    }
+
     fn is_same_socket(&self, s: &Arc<UdpSocket>) -> bool {
         self.runtime.read().as_ref().map(|r| Arc::ptr_eq(&r.socket, s)).unwrap_or(false)
     }
@@ -774,6 +799,7 @@ impl VirtualCdj {
         self.set_tempo_master(None);
         let mode = self.mode();
         if let Some(rt) = self.runtime.write().take() {
+            self.device_finder.set_preferred_interface(None);
             self.device_finder.remove_ignored_address(rt.interface.address);
             if mode == CompatibilityMode::OpusLighting {
                 self.device_finder.remove_ignored_address(rt.interface.broadcast);
@@ -864,7 +890,7 @@ impl VirtualCdj {
         let settings = self.settings();
         let name = self.device_name();
         let Some((broadcast, local, mac)) = self.runtime.read().as_ref().map(|r| {
-            (r.interface.broadcast, r.interface.address, r.interface.hardware_address.unwrap_or_default())
+            (r.interface.broadcast, r.interface.address, r.interface.announced_hardware_address())
         }) else {
             return false;
         };
@@ -972,7 +998,7 @@ impl VirtualCdj {
 
     fn request_number_from_mixer(&self, mixer: Ipv4Addr) {
         let Some((local, mac)) =
-            self.runtime.read().as_ref().map(|r| (r.interface.address, r.interface.hardware_address.unwrap_or_default()))
+            self.runtime.read().as_ref().map(|r| (r.interface.address, r.interface.announced_hardware_address()))
         else {
             return;
         };

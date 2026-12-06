@@ -130,6 +130,7 @@ fn joins_network_receives_status_and_fetches_metadata() {
             prefix_length: 8,
             broadcast: US,
             hardware_address: Some([2, 0, 0, 0, 0, 1]),
+            index: None,
         }),
     };
     let link = ProDjLink::new(config);

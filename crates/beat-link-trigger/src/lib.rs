@@ -6,6 +6,7 @@
 pub mod app;
 pub mod carabiner;
 pub mod config;
+pub mod dvs;
 pub mod expressions;
 #[cfg(feature = "gui")]
 pub mod gui;

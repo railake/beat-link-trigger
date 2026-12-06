@@ -115,6 +115,7 @@ fn network(ports: Ports, broadcast: Ipv4Addr) -> NetworkConfig {
             prefix_length: 8,
             broadcast,
             hardware_address: Some([2, 0, 0, 0, 0, 1]),
+            index: None,
         }),
     }
 }
