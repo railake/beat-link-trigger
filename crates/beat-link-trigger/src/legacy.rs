@@ -67,18 +67,6 @@ impl Edn {
             _ => None,
         }
     }
-    /// Map entries keyed by keyword name.
-    pub fn keyword_map(&self) -> BTreeMap<String, &Edn> {
-        let mut m = BTreeMap::new();
-        if let Edn::Map(entries) = self {
-            for (k, v) in entries {
-                if let Edn::Keyword(name) = k {
-                    m.insert(name.clone(), v);
-                }
-            }
-        }
-        m
-    }
 }
 
 /// Errors reading EDN.

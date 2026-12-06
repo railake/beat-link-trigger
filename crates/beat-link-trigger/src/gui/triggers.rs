@@ -956,7 +956,7 @@ impl Gui {
                 _ => (
                     rules::sentence(c, !action_code(c).is_empty())
                         .split_once(": ")
-                        .map(|(_, rest)| capitalize(rest))
+                        .map(|(_, rest)| rules::capitalize(rest))
                         .unwrap_or_default(),
                     pal::TEXT_DIM.get(),
                 ),
@@ -1708,14 +1708,6 @@ fn pad(ui: &mut Ui, color: Color32, on: bool, lit: bool) {
         }
     } else {
         p.rect_filled(r, CornerRadius::same(3), pal::LED_OFF.get());
-    }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
     }
 }
 

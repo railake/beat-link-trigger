@@ -168,11 +168,6 @@ impl Feature {
         matches!(self.section(), Section::Lights) || self == Feature::MidiClock
     }
 
-    /// Whether the feature controls the players (and so needs to be able to).
-    pub fn controls_decks(self) -> bool {
-        self.section() == Section::Decks
-    }
-
     /// The decks it has a trigger for, for features with one per deck.
     pub fn per_deck(self) -> bool {
         self == Feature::OnAirLights

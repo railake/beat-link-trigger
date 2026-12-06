@@ -4,6 +4,7 @@
 
 use super::theme::{self, pal};
 use super::widgets::{self, Segment};
+use super::rule_editor::note_name;
 use super::Gui;
 use eframe::egui::{self, vec2, Color32, CornerRadius, RichText, Sense, Ui};
 use std::time::{Duration, Instant};
@@ -81,19 +82,6 @@ impl MonitorState {
             .filter(|l| is_problem(l.level))
             .count();
     }
-}
-
-const NOTE_NAMES: [&str; 12] = [
-    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-];
-
-/// A MIDI note number as a name, with middle C (60) as C3 as in most DJ software.
-fn note_name(n: u8) -> String {
-    format!(
-        "{}{}",
-        NOTE_NAMES[usize::from(n % 12)],
-        i16::from(n / 12) - 2
-    )
 }
 
 /// Describe a MIDI message: (kind, details, color).

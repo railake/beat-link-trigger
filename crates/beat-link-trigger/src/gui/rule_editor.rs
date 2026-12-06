@@ -42,7 +42,7 @@ pub(super) struct Surroundings {
 
 /// The note name of a MIDI note number, in the C3 = 60 convention most DJ and
 /// lighting software uses.
-fn note_name(n: u8) -> String {
+pub(super) fn note_name(n: u8) -> String {
     const NAMES: [&str; 12] = [
         "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
     ];

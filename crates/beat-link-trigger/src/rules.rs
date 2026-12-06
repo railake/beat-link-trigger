@@ -21,9 +21,6 @@ use serde::{Deserialize, Serialize};
 /// controllers on before releasing them.
 pub const PULSE_MS: u64 = 100;
 
-/// Phrase lengths offered for [`TriggerEvent::EveryBars`].
-pub const PHRASE_LENGTHS: [u8; 6] = [2, 4, 8, 16, 32, 64];
-
 fn yes() -> bool {
     true
 }
@@ -54,17 +51,6 @@ pub enum TriggerEvent {
 }
 
 impl TriggerEvent {
-    /// The events offered in the picker, in order.
-    pub const CHOICES: [TriggerEvent; 7] = [
-        TriggerEvent::Playing,
-        TriggerEvent::OnAir,
-        TriggerEvent::TempoMaster,
-        TriggerEvent::Beat,
-        TriggerEvent::Downbeat,
-        TriggerEvent::EveryBars(16),
-        TriggerEvent::TrackLoaded,
-    ];
-
     /// Events that last a while (they start, then end) rather than happen at an instant.
     pub fn is_state(self) -> bool {
         matches!(
@@ -1261,7 +1247,8 @@ fn list(items: &[String]) -> String {
     }
 }
 
-fn capitalize(s: &str) -> String {
+/// The text with its first letter upper-cased.
+pub(crate) fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),

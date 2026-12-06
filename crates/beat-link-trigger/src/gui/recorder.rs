@@ -5,6 +5,7 @@
 use super::theme::{self, pal};
 use super::widgets::{self, Led, Segment};
 use super::{dialogs, services, Gui};
+use crate::recorder::encode::format_rate;
 use crate::recorder::tracklist::format_timestamp;
 use crate::recorder::{
     AudioFormat, InputDevice, Levels, Recorder, RecorderConfig, RecorderStatus, MP3_BITRATES,
@@ -613,14 +614,6 @@ fn size_hint(cfg: &RecorderConfig, rate: u32) -> String {
         ""
     };
     format!("An hour takes {about}{}.{split}", format_size(bytes))
-}
-
-fn format_rate(rate: u32) -> String {
-    if rate % 1000 == 0 {
-        format!("{} kHz", rate / 1000)
-    } else {
-        format!("{:.1} kHz", f64::from(rate) / 1000.0)
-    }
 }
 
 fn format_size(bytes: u64) -> String {
