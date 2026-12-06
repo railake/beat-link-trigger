@@ -553,8 +553,10 @@ impl MetadataFinder {
             .device_finder
             .latest_announcement_from(player)
             .ok_or_else(|| {
+                // Not NotFound: the player may only have missed a keep-alive, so the
+                // fetch is worth retrying (NotFound means nothing could ever answer).
                 io::Error::new(
-                    io::ErrorKind::NotFound,
+                    io::ErrorKind::NotConnected,
                     format!("player {player} not found"),
                 )
             })?;
