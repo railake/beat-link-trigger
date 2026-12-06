@@ -359,14 +359,26 @@ impl Gui {
                     .max_rect(cell)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            // As in djay, the decks in the left half are mirrored so that each
+            // deck's tempo and time sit at the window's outer edge.
+            let mirror = columns % 2 == 0 && col < columns / 2;
             match decks.get(i) {
-                Some(deck) => self.deck_header(&mut child, cell, deck, actions),
+                Some(deck) => self.deck_header(&mut child, cell, deck, mirror, actions),
                 None => empty_deck_header(&mut child, cell, i, actions),
             }
         }
     }
 
-    fn deck_header(&mut self, ui: &mut Ui, cell: Rect, deck: &Deck, actions: &mut Vec<DeckAction>) {
+    /// One deck's header. `mirror` puts the tempo and time block on the left
+    /// (the window's outer edge for a left-hand deck) and the track on its right.
+    fn deck_header(
+        &mut self,
+        ui: &mut Ui,
+        cell: Rect,
+        deck: &Deck,
+        mirror: bool,
+        actions: &mut Vec<DeckAction>,
+    ) {
         let inner = cell.shrink2(vec2(PAD, 10.0));
         let narrow = inner.width() < NARROW;
         let painter = ui.painter().clone();
@@ -382,33 +394,46 @@ impl Gui {
             );
         }
 
-        // Row 1: deck number, artwork, title / artist / key, then tempo and time.
+        // Row 1: deck number, artwork, title / artist / key, then tempo and time
+        // (or, mirrored, time and tempo first).
         let row1 = Rect::from_min_size(inner.min, vec2(inner.width(), 48.0));
+        let time_w = 86.0;
+        let tempo_w = if narrow { 58.0 } else { 74.0 };
+        // The tempo and time block, and the track's part of the row.
+        let block_w = time_w + tempo_w + 6.0;
+        let track_row = if mirror {
+            Rect::from_min_max(pos2(row1.left() + block_w + 14.0, row1.top()), row1.max)
+        } else {
+            row1
+        };
         widgets::paint_deck_tile(
             &painter,
-            Rect::from_min_size(row1.min, vec2(22.0, 22.0)),
+            Rect::from_min_size(track_row.min, vec2(22.0, 22.0)),
             deck.number(),
             true,
         );
         if deck.sim.is_some() {
             painter.text(
-                row1.min + vec2(11.0, 33.0),
+                track_row.min + vec2(11.0, 33.0),
                 egui::Align2::CENTER_CENTER,
                 "VIRT",
                 theme::display_font(8.5),
                 pal::TEXT_FAINT.get(),
             );
         }
-        let mut text_left = row1.left() + 30.0;
+        let mut text_left = track_row.left() + 30.0;
         if !narrow {
             let art = Rect::from_min_size(pos2(text_left, row1.top()), vec2(48.0, 48.0));
             let texture = track.and_then(|t| self.decks.art.get(ui.ctx(), t));
             waveform::paint_art(&painter, art, texture.as_ref());
             text_left = art.right() + 10.0;
         }
-        let time_w = 86.0;
-        let tempo_w = if narrow { 58.0 } else { 74.0 };
-        let text_w = (row1.right() - time_w - tempo_w - 8.0 - text_left).max(40.0);
+        let text_right = if mirror {
+            row1.right()
+        } else {
+            row1.right() - block_w - 2.0
+        };
+        let text_w = (text_right - text_left).max(40.0);
         let (title, artist) = match md {
             Some(md) => (md.title.clone(), md.artist_label().to_string()),
             None if status.map(|s| s.is_track_loaded()).unwrap_or(false) => {
@@ -459,7 +484,24 @@ impl Gui {
         }
 
         // Time: elapsed large, remaining small, beat in bar underneath.
-        let time_right = pos2(row1.right(), row1.top() - 2.0);
+        // Right-aligned text at the block's right edge, or left-aligned at its
+        // left edge when mirrored.
+        let (time_x, tempo_x, align_top, align_bottom) = if mirror {
+            (
+                row1.left(),
+                row1.left() + time_w + 6.0,
+                egui::Align2::LEFT_TOP,
+                egui::Align2::LEFT_BOTTOM,
+            )
+        } else {
+            (
+                row1.right(),
+                row1.right() - time_w - 6.0,
+                egui::Align2::RIGHT_TOP,
+                egui::Align2::RIGHT_BOTTOM,
+            )
+        };
+        let time_right = pos2(time_x, row1.top() - 2.0);
         let elapsed = deck
             .info
             .position_ms
@@ -467,7 +509,7 @@ impl Gui {
             .unwrap_or_else(|| "--:--.-".into());
         painter.text(
             time_right,
-            egui::Align2::RIGHT_TOP,
+            align_top,
             elapsed,
             theme::mono_font(18.0),
             if deck.info.position_ms.is_some() {
@@ -479,7 +521,7 @@ impl Gui {
         if let (Some(pos), Some(len)) = (deck.info.position_ms, deck.length_ms) {
             painter.text(
                 time_right + vec2(0.0, 22.0),
-                egui::Align2::RIGHT_TOP,
+                align_top,
                 format!("-{}", short_time(len - pos)),
                 theme::mono_font(11.5),
                 pal::TEXT_DIM.get(),
@@ -489,10 +531,8 @@ impl Gui {
         let counted =
             status.and_then(|s| playhead::beat_at(track.map(|t| &**t), deck.info.position_ms, s));
         if let Some((_, in_bar)) = counted.filter(|(_, in_bar)| *in_bar > 0) {
-            let r = Rect::from_min_size(
-                pos2(row1.right() - 44.0, row1.bottom() - 5.0),
-                vec2(44.0, 5.0),
-            );
+            let left = if mirror { time_x } else { time_x - 44.0 };
+            let r = Rect::from_min_size(pos2(left, row1.bottom() - 5.0), vec2(44.0, 5.0));
             waveform::paint_beat_indicator(&painter, r, in_bar);
         }
         // Tempo and pitch.
@@ -507,24 +547,24 @@ impl Gui {
                     .to_string()
             })
             .unwrap_or_default();
-        let tempo_right = row1.right() - time_w - 6.0;
+        let tempo_right = tempo_x;
         painter.text(
             pos2(tempo_right, row1.top() - 2.0),
-            egui::Align2::RIGHT_TOP,
+            align_top,
             bpm,
             theme::mono_font(if narrow { 15.0 } else { 18.0 }),
             pal::TEXT.get(),
         );
         painter.text(
             pos2(tempo_right, row1.top() + 22.0),
-            egui::Align2::RIGHT_TOP,
+            align_top,
             pitch,
             theme::mono_font(11.5),
             pal::TEXT_DIM.get(),
         );
         painter.text(
             pos2(tempo_right, row1.bottom() + 1.0),
-            egui::Align2::RIGHT_BOTTOM,
+            align_bottom,
             "BPM",
             theme::display_font(9.0),
             pal::TEXT_FAINT.get(),
@@ -676,34 +716,7 @@ impl Gui {
                     sim_pitch(ui, sim, actions);
                 }
             }
-            None => {
-                let playing = deck.playing();
-                let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 12.0, pal::BG_CONTROL);
-                widgets::paint_transport_glyph(
-                    ui.painter(),
-                    rect,
-                    !playing,
-                    if playing {
-                        pal::PLAY
-                    } else {
-                        pal::TEXT_FAINT.get()
-                    },
-                );
-                let on = |f: fn(&beat_link::packets::CdjStatus) -> bool| {
-                    status.map(|s| f(s)).unwrap_or(false)
-                };
-                widgets::state_pill(
-                    ui,
-                    "MASTER",
-                    pal::MASTER,
-                    on(|s| s.is_tempo_master()),
-                    false,
-                );
-                widgets::state_pill(ui, "SYNC", pal::SYNC, on(|s| s.is_synced()), false);
-                widgets::state_pill(ui, "ON AIR", pal::ON_AIR, on(|s| s.is_on_air()), false);
-            }
+            None => self.player_controls(ui, deck, actions),
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             icons::menu(ui, Icon::More, "Deck actions", |ui| {
@@ -721,6 +734,90 @@ impl Gui {
                 );
             }
         });
+    }
+
+    /// The transport and state buttons of a real player. Online, they control
+    /// it through what Pro DJ Link lets another device ask (see
+    /// [`crate::remote`]): play and stop (as a mixer's Fader Start), sync,
+    /// tempo master and on air. Offline they only show its state.
+    fn player_controls(&self, ui: &mut Ui, deck: &Deck, actions: &mut Vec<DeckAction>) {
+        use crate::remote::{RemoteCommand, FADER_START_DECKS, ON_AIR_DECKS};
+        let n = deck.number();
+        let status = deck.info.status.as_ref();
+        let on = |f: fn(&beat_link::packets::CdjStatus) -> bool| status.is_some_and(|s| f(s));
+        let live = self.app.is_online();
+        let offline_tip = "Go online to control this player";
+        let playing = deck.playing();
+        let can_start = live && FADER_START_DECKS.contains(&n);
+        if can_start {
+            let tip = if playing {
+                "Stop and return to the cue point (sent as a mixer Fader Start)"
+            } else {
+                "Start playing (sent as a mixer Fader Start)"
+            };
+            if widgets::play_button(ui, playing, deck.color(), 24.0)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                actions.push(DeckAction::Remote(if playing {
+                    RemoteCommand::Stop(n)
+                } else {
+                    RemoteCommand::Play(n)
+                }));
+            }
+        } else {
+            let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 12.0, pal::BG_CONTROL);
+            let glyph = if playing {
+                pal::PLAY
+            } else {
+                pal::TEXT_FAINT.get()
+            };
+            widgets::paint_transport_glyph(ui.painter(), rect, !playing, glyph);
+            response.on_hover_text(if live {
+                "Fader Start only reaches players 1–4"
+            } else {
+                offline_tip
+            });
+        }
+        let master = on(|s| s.is_tempo_master());
+        let pill = widgets::state_pill(ui, "MASTER", pal::MASTER, master, live);
+        if live {
+            if pill.on_hover_text("Make this player tempo master").clicked() && !master {
+                actions.push(DeckAction::Remote(RemoteCommand::MakeMaster(n)));
+            }
+        } else {
+            pill.on_hover_text(offline_tip);
+        }
+        let synced = on(|s| s.is_synced());
+        let pill = widgets::state_pill(ui, "SYNC", pal::SYNC, synced, live);
+        if live {
+            if pill.on_hover_text("Turn Beat Sync on or off").clicked() {
+                actions.push(DeckAction::Remote(RemoteCommand::Sync(n, !synced)));
+            }
+        } else {
+            pill.on_hover_text(offline_tip);
+        }
+        let on_air = on(|s| s.is_on_air());
+        let can_air = live && ON_AIR_DECKS.contains(&n);
+        let pill = widgets::state_pill(ui, "ON AIR", pal::ON_AIR, on_air, can_air);
+        if can_air {
+            let tip = "Mark the channel on or off the air (for mixers that don't report it)";
+            if pill.on_hover_text(tip).clicked() {
+                actions.push(DeckAction::Remote(RemoteCommand::OnAir(n, !on_air)));
+            }
+        } else {
+            pill.on_hover_text(offline_tip);
+        }
+        if live {
+            let load = ui
+                .add(egui::Button::new(RichText::new("LOAD").size(11.0)).small())
+                .on_hover_text("Load a track from the network's media onto this player");
+            if load.clicked() {
+                actions.push(DeckAction::LoadTrack(n));
+            }
+        }
     }
 
     /// Everything that can be done with a deck, for its ••• button and context menu.

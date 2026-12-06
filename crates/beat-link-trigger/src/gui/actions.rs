@@ -33,6 +33,8 @@ pub enum ChromeAction {
     Connect,
     Disconnect,
     ShowLink,
+    /// Show a page of the library (from the toolbar's tool buttons).
+    ShowPage(Page),
     ExpressionReference,
     KeyboardShortcuts,
     UserGuide,
@@ -81,6 +83,7 @@ impl Gui {
             ChromeAction::Connect => self.connect(),
             ChromeAction::Disconnect => self.disconnect(),
             ChromeAction::ShowLink => self.page = Page::Link,
+            ChromeAction::ShowPage(page) => self.page = page,
             ChromeAction::ExpressionReference => self.editor.show_reference = true,
             ChromeAction::KeyboardShortcuts => self.dialogs.show_shortcuts = true,
             ChromeAction::UserGuide => ctx.open_url(egui::OpenUrl::new_tab(USER_GUIDE)),

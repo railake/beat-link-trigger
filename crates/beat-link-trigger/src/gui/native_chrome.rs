@@ -4,7 +4,10 @@
 //! egui would draw: from macOS 26 its controls are Liquid Glass. The File, View,
 //! Window and Help menus move to the menu bar. The toolbar has:
 //!
-//! - the deck view chooser (Waveforms, Decks, Library) in the center;
+//! - at the leading edge, djay's cluster of tool buttons: Set Recorder (red
+//!   while recording), Mixer, CDJ Screens and Add Virtual Deck;
+//! - the deck view chooser (Waveforms, Decks, Library) as icons at the trailing
+//!   edge, beside the network controls, where djay keeps its layout buttons;
 //! - a SIMULATING badge while virtual decks generate status;
 //! - a LINK button while Carabiner connects to Ableton Link (it opens the Link page);
 //! - the network status, whose menu says what BLT is on the network as;
@@ -39,6 +42,8 @@ pub(super) struct ChromeState {
     /// The LINK button's text, while connected to Ableton Link.
     pub link: Option<String>,
     pub simulating: bool,
+    /// Whether the set recorder is recording, which turns its button red.
+    pub recording: bool,
     /// The window subtitle: the open configuration file's name.
     pub document: String,
     /// The open configuration file, unless it is the working preferences.
@@ -108,6 +113,7 @@ impl Gui {
                 )
             }),
             simulating: self.app.simulator.is_simulating(),
+            recording: self.app.recorder.is_recording(),
             document,
             document_path,
         }
@@ -188,6 +194,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{wrap, ChromeState, NetworkState};
+    use crate::gui::Page;
     use crate::app::OnlineState;
     use crate::config::Appearance;
     use crate::gui::actions::ChromeAction;
@@ -210,7 +217,7 @@ mod imp {
         NSToolbarItemGroupSelectionMode, NSToolbarItemStyle, NSView, NSWindow,
         NSWindowTitleVisibility, NSWindowToolbarStyle,
     };
-    use objc2_foundation::{NSArray, NSObject, NSSet, NSString, NSURL};
+    use objc2_foundation::{NSArray, NSObject, NSString, NSURL};
     use std::cell::{OnceCell, RefCell};
 
     /// The deck views, in the order of the chooser's segments.
@@ -219,6 +226,8 @@ mod imp {
         (DeckView::Decks, "Decks"),
         (DeckView::Hidden, "Library"),
     ];
+    /// The SF Symbol for each deck view, in the same order.
+    const VIEW_SYMBOLS: [&str; 3] = ["waveform", "rectangle.split.2x1", "list.bullet.rectangle"];
 
     // Toolbar item identifiers.
     const VIEW: &str = "view";
@@ -226,10 +235,25 @@ mod imp {
     const LINK: &str = "link";
     const NETWORK: &str = "network";
     const CONNECT: &str = "connect";
+    const RECORDER: &str = "recorder";
+    const MIXER: &str = "mixer";
+    const SCREENS: &str = "screens";
+    const ADD_DECK: &str = "add-deck";
+
+    /// djay's tool cluster at the leading edge: identifier, SF Symbol, label,
+    /// tooltip and the action each button queues.
+    const TOOLS: [(&str, &str, &str, &str, ChromeAction); 4] = [
+        (RECORDER, "record.circle", "Set Recorder", "Record the set: audio plus a tracklist", ChromeAction::ShowPage(Page::Recorder)),
+        (MIXER, "slider.vertical.3", "Mixer", "The DJM mixer's faders, knobs and effects", ChromeAction::ShowPage(Page::Mixer)),
+        (SCREENS, "display.2", "CDJ Screens", "Every player's screen, with remote controls (⇧⌘D)", ChromeAction::ToggleCdjScreens),
+        (ADD_DECK, "plus.rectangle.on.rectangle", "Add Virtual Deck", "A simulated player to test triggers and shows without hardware", ChromeAction::AddVirtualDeck),
+    ];
 
     /// The toolbar's items, made once: the toolbar can't be customized, so it
     /// asks for each only once.
     struct Items {
+        /// The tool buttons, in the order of [`TOOLS`].
+        tools: Vec<Retained<NSToolbarItem>>,
         view: Retained<NSToolbarItemGroup>,
         simulating: Retained<NSToolbarItem>,
         link: Retained<NSToolbarItem>,
@@ -239,6 +263,9 @@ mod imp {
 
     impl Items {
         fn get(&self, identifier: &str) -> Option<Retained<NSToolbarItem>> {
+            if let Some(i) = TOOLS.iter().position(|(id, ..)| *id == identifier) {
+                return self.tools.get(i).cloned();
+            }
             match identifier {
                 VIEW => Some(Retained::into_super(self.view.clone())),
                 SIMULATING => Some(self.simulating.clone()),
@@ -320,14 +347,16 @@ mod imp {
     fn identifiers() -> Retained<NSArray<NSString>> {
         // SAFETY: an AppKit string constant, valid for the life of the process.
         let flexible = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.retain();
-        NSArray::from_retained_slice(&[
-            ns_string(VIEW),
+        let mut ids: Vec<_> = TOOLS.iter().map(|(id, ..)| ns_string(id)).collect();
+        ids.extend([
             flexible,
             ns_string(SIMULATING),
             ns_string(LINK),
+            ns_string(VIEW),
             ns_string(NETWORK),
             ns_string(CONNECT),
-        ])
+        ]);
+        NSArray::from_retained_slice(&ids)
     }
 
     impl Controller {
@@ -411,10 +440,26 @@ mod imp {
         fn make_items(&self) -> Items {
             let mtm = MainThreadMarker::from(self);
             let titles = NSArray::from_retained_slice(&VIEWS.map(|(_, title)| ns_string(title)));
+            let images: Option<Vec<_>> = VIEWS
+                .iter()
+                .zip(VIEW_SYMBOLS)
+                .map(|((_, title), symbol)| symbol_image(symbol, title))
+                .collect();
             // SAFETY: the controller implements chooseView:, and outlives the
             // toolbar (the group holds it weakly).
             let view = unsafe {
-                NSToolbarItemGroup::groupWithItemIdentifier_titles_selectionMode_labels_target_action(
+                match images {
+                    // Icons, as djay's layout buttons; the titles become tooltips.
+                    Some(images) => NSToolbarItemGroup::groupWithItemIdentifier_images_selectionMode_labels_target_action(
+                        &ns_string(VIEW),
+                        &NSArray::from_retained_slice(&images),
+                        NSToolbarItemGroupSelectionMode::SelectOne,
+                        Some(&titles),
+                        Some(self.target()),
+                        Some(sel!(chooseView:)),
+                        mtm,
+                    ),
+                    None => NSToolbarItemGroup::groupWithItemIdentifier_titles_selectionMode_labels_target_action(
                     &ns_string(VIEW),
                     &titles,
                     NSToolbarItemGroupSelectionMode::SelectOne,
@@ -422,8 +467,12 @@ mod imp {
                     Some(self.target()),
                     Some(sel!(chooseView:)),
                     mtm,
-                )
+                ),
+                }
             };
+            for (sub, (_, title)) in view.subitems().iter().zip(VIEWS) {
+                sub.setToolTip(Some(&ns_string(title)));
+            }
             view.setLabel(&ns_string("View"));
             view.setToolTip(Some(&ns_string(
                 "How much room the decks take (⌘D for the next)",
@@ -456,7 +505,20 @@ mod imp {
             for (item, tint) in [(&simulating, pal::WARN.get()), (&link, pal::SYNC)] {
                 prominent(item, Some(tint));
             }
+            let tools = TOOLS
+                .iter()
+                .map(|(id, symbol, label, tip, action)| {
+                    let item = self.button(id, tip, Some(*action));
+                    item.setLabel(&ns_string(label));
+                    match symbol_image(symbol, label) {
+                        Some(image) => item.setImage(Some(&image)),
+                        None => item.setTitle(&ns_string(label)),
+                    }
+                    item
+                })
+                .collect();
             Items {
+                tools,
                 view,
                 simulating,
                 link,
@@ -688,6 +750,14 @@ mod imp {
         item.setBackgroundTintColor(tint.map(ns_color).as_deref());
     }
 
+    /// An SF Symbol for a toolbar button, or None on a system without it.
+    fn symbol_image(symbol: &str, description: &str) -> Option<Retained<NSImage>> {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &ns_string(symbol),
+            Some(&ns_string(description)),
+        )
+    }
+
     /// A colored dot, like the LEDs elsewhere, for the network status button.
     fn status_dot(color: Color32, description: &str) -> Option<Retained<NSImage>> {
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -752,7 +822,6 @@ mod imp {
         toolbar.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
         toolbar.setAllowsUserCustomization(false);
-        toolbar.setCenteredItemIdentifiers(&NSSet::from_retained_slice(&[ns_string(VIEW)]));
         window.setToolbar(Some(&toolbar));
         window.setToolbarStyle(NSWindowToolbarStyle::Unified);
         window.setTitleVisibility(NSWindowTitleVisibility::Visible);
@@ -811,6 +880,12 @@ mod imp {
                     items.link.setLabel(&ns_string(text));
                 }
                 items.link.setHidden(state.link.is_none());
+            }
+            if changed(&|o| o.recording == state.recording) {
+                if let Some(i) = TOOLS.iter().position(|(id, ..)| *id == RECORDER) {
+                    let tint = state.recording.then(|| pal::ERR.get());
+                    prominent(&items.tools[i], tint);
+                }
             }
             if changed(&|o| o.simulating == state.simulating) {
                 items.simulating.setHidden(!state.simulating);
