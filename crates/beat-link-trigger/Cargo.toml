@@ -57,7 +57,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4.5", features = ["derive"] }
 directories = "5"
 minijinja = { version = "2", features = ["loader", "json"] }
-png = "0.17"
+png = "0.18"
 rhai = { version = "1.20", features = ["sync", "serde"] }
 rosc = "0.10"
 # Digests of approved expression source (see `trust`).
