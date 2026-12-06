@@ -223,35 +223,16 @@ impl DeckLoader {
     /// Start loading a track onto a deck in the background. Returns false if a
     /// load is already under way.
     pub fn load(self: &Arc<Self>, deck: u8, track: &Track) -> bool {
-        if self.busy.swap(true, Ordering::AcqRel) {
-            return false;
-        }
         let wanted = Wanted {
             collection_id: Some(track.id.clone()),
             title: track.title.clone(),
             artist: track.artist.clone(),
             length: track.length,
         };
-        self.set_status(LoadStatus::Working(format!(
-            "Loading “{}” onto deck {deck}…",
-            wanted.title
-        )));
-        let me = self.clone();
-        thread::spawn(move || {
-            let result = me.find_and_load(deck, &wanted);
-            me.set_status(match result {
-                Ok(message) => LoadStatus::Done(message),
-                Err(message) => {
-                    log::warn!(
-                        "Unable to load “{}” on deck {deck}: {message}",
-                        wanted.title
-                    );
-                    LoadStatus::Failed(message)
-                }
-            });
-            me.busy.store(false, Ordering::Release);
-        });
-        true
+        let working = format!("Loading “{}” onto deck {deck}…", wanted.title);
+        self.run(deck, wanted, working, |me, deck, wanted| {
+            me.find_and_load(deck, wanted)
+        })
     }
 
     /// Start loading a track whose id on a media is already known (because it was
@@ -264,33 +245,56 @@ impl DeckLoader {
         rekordbox_id: u32,
         title: &str,
     ) -> bool {
-        if self.busy.swap(true, Ordering::AcqRel) {
-            return false;
-        }
         let wanted = Wanted {
             collection_id: None,
             title: title.to_string(),
             artist: String::new(),
             length: 0,
         };
-        self.set_status(LoadStatus::Working(format!(
+        let working = format!(
             "Loading “{title}” onto deck {deck} from {}…",
             media.description
-        )));
-        let (me, media) = (self.clone(), media.clone());
+        );
+        let media = media.clone();
+        self.run(deck, wanted, working, move |me, deck, wanted| {
+            me.check_deck(deck)?;
+            if !mounted_media(&me.link)
+                .iter()
+                .any(|m| m.player == media.player && m.slot == media.slot)
+            {
+                return Err(format!(
+                    "The media in {} has been removed.",
+                    media.description
+                ));
+            }
+            me.send(deck, &media, rekordbox_id, wanted)
+        })
+    }
+
+    /// Run a load in the background, one at a time, reporting progress and the
+    /// outcome through the status. Returns false if a load is already under way.
+    fn run(
+        self: &Arc<Self>,
+        deck: u8,
+        wanted: Wanted,
+        working: String,
+        job: impl FnOnce(&Self, u8, &Wanted) -> Result<String, String> + Send + 'static,
+    ) -> bool {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.set_status(LoadStatus::Working(working));
+        let me = self.clone();
         thread::spawn(move || {
-            let result = me.check_deck(deck).and_then(|()| {
-                if !mounted_media(&me.link)
-                    .iter()
-                    .any(|m| m.player == media.player && m.slot == media.slot)
-                {
-                    return Err(format!(
-                        "The media in {} has been removed.",
-                        media.description
-                    ));
+            // Clear the busy flag even if the job panics, or no load could start again.
+            struct Idle<'a>(&'a AtomicBool);
+            impl Drop for Idle<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
                 }
-                me.send(deck, &media, rekordbox_id, &wanted)
-            });
+            }
+            let _idle = Idle(&me.busy);
+            let result = job(&me, deck, &wanted);
             me.set_status(match result {
                 Ok(message) => LoadStatus::Done(message),
                 Err(message) => {
@@ -301,7 +305,6 @@ impl DeckLoader {
                     LoadStatus::Failed(message)
                 }
             });
-            me.busy.store(false, Ordering::Release);
         });
         true
     }
