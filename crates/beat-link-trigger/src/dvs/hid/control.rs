@@ -215,12 +215,14 @@ mod tests {
 
     #[test]
     fn encodes_elapsed_time_struct() {
-        let mut report = OutputReport::default();
-        report.elapsed_ms = 65_432; // 1:05.432
-        report.length_ms = 429_000;
-        report.playing = true;
-        report.bpm = 128.5;
-        report.pitch_percent = -3.25;
+        let report = OutputReport {
+            elapsed_ms: 65_432, // 1:05.432
+            length_ms: 429_000,
+            playing: true,
+            bpm: 128.5,
+            pitch_percent: -3.25,
+            ..OutputReport::default()
+        };
         let bytes = report.encode();
         assert_eq!(bytes[1], 0x21);
         assert_eq!(bytes[0x0B], 1); // minutes

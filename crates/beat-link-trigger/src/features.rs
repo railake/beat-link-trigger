@@ -603,7 +603,7 @@ mod tests {
         );
         for f in PULSE_FEATURES {
             assert!(f.is_pulse());
-            assert_eq!(f.pulse_mode_label().is_some(), true);
+            assert!(f.pulse_mode_label().is_some());
         }
     }
 }

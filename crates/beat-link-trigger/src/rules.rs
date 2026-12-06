@@ -1888,11 +1888,11 @@ mod tests {
             channel: 1,
         };
         assert_eq!(
-            any_deck(TriggerEvent::Playing, &[deck.clone()]),
+            any_deck(TriggerEvent::Playing, std::slice::from_ref(&deck)),
             PlayerChoice::Each
         );
         assert_eq!(
-            any_deck(TriggerEvent::TrackLoaded, &[note.clone()]),
+            any_deck(TriggerEvent::TrackLoaded, std::slice::from_ref(&note)),
             PlayerChoice::Each,
             "pulses on each load"
         );

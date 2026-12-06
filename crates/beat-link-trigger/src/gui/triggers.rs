@@ -620,7 +620,7 @@ impl Gui {
                 let segments: Vec<Segment<'_, Feature>> = features::PULSE_FEATURES
                     .iter()
                     .zip(labels.iter())
-                    .map(|(f, l)| Segment::new(*f, *l))
+                    .map(|(f, l)| Segment::new(*f, l))
                     .collect();
                 // Changing the mode always goes through PulseMode so the other two
                 // are switched off, whether the pad was already on or not.

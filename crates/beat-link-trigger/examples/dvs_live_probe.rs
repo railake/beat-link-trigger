@@ -2,9 +2,14 @@ fn main() {
     println!("=== HID (Pioneer/AlphaTheta) ===");
     match beat_link_trigger::dvs::list_devices() {
         Ok(devs) => {
-            if devs.is_empty() { println!("(none)"); }
+            if devs.is_empty() {
+                println!("(none)");
+            }
             for d in devs {
-                println!("{:04x}:{:04x} {} / {}  path={}", d.vendor_id, d.product_id, d.manufacturer, d.product, d.path);
+                println!(
+                    "{:04x}:{:04x} {} / {}  path={}",
+                    d.vendor_id, d.product_id, d.manufacturer, d.product, d.path
+                );
             }
         }
         Err(e) => println!("list_devices error: {e}"),
@@ -12,21 +17,25 @@ fn main() {
 
     println!("\n=== cpal hosts/devices ===");
     let host = cpal::default_host();
-    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::HostTrait;
     println!("default host: {:?}", host.id());
     if let Some(d) = host.default_output_device() {
-        println!("default output: {}", d.name().unwrap_or_else(|_| "?".into()));
+        println!("default output: {}", label(&d));
     }
     if let Some(d) = host.default_input_device() {
-        println!("default input: {}", d.name().unwrap_or_else(|_| "?".into()));
+        println!("default input: {}", label(&d));
     }
     println!("outputs:");
     if let Ok(devs) = host.output_devices() {
-        for d in devs { println!("  - {}", d.name().unwrap_or_else(|_| "?".into())); }
+        for d in devs {
+            println!("  - {}", label(&d));
+        }
     }
     println!("inputs:");
     if let Ok(devs) = host.input_devices() {
-        for d in devs { println!("  - {}", d.name().unwrap_or_else(|_| "?".into())); }
+        for d in devs {
+            println!("  - {}", label(&d));
+        }
     }
 
     println!("\n=== Engine live start/seek/play ===");
@@ -40,7 +49,10 @@ fn main() {
             engine.set_playing(1, true);
             std::thread::sleep(std::time::Duration::from_millis(800));
             let snap = engine.snapshot(1);
-            println!("after ~800ms play: pos={}ms playing={} len={}ms", snap.position_ms, snap.playing, snap.length_ms);
+            println!(
+                "after ~800ms play: pos={}ms playing={} len={}ms",
+                snap.position_ms, snap.playing, snap.length_ms
+            );
             engine.seek_ms(1, 2000);
             let snap = engine.snapshot(1);
             println!("after seek 2000: pos={}ms", snap.position_ms);
@@ -50,4 +62,12 @@ fn main() {
         }
         Err(e) => println!("engine.start failed: {e}"),
     }
+}
+
+fn label(device: &cpal::Device) -> String {
+    use cpal::traits::DeviceTrait;
+    device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "?".into())
 }

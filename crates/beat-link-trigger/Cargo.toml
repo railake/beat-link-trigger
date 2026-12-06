@@ -18,10 +18,6 @@ path = "src/main.rs"
 name = "dvs_live_probe"
 required-features = ["dvs"]
 
-[[example]]
-name = "check_anlz"
-required-features = ["rekordbox"]
-
 [features]
 default = ["gui", "midi", "recording", "rekordbox", "dvs"]
 gui = [

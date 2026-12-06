@@ -575,11 +575,11 @@ impl Gui {
                             ui.label(RichText::new(what).color(pal::TEXT_DIM));
                             ui.end_row();
                         }
-                        for (keys, what) in [("⌘↩", "Apply the expression being edited")] {
-                            ui.label(RichText::new(keys).monospace().color(pal::TEXT));
-                            ui.label(RichText::new(what).color(pal::TEXT_DIM));
-                            ui.end_row();
-                        }
+                        ui.label(RichText::new("⌘↩").monospace().color(pal::TEXT));
+                        ui.label(
+                            RichText::new("Apply the expression being edited").color(pal::TEXT_DIM),
+                        );
+                        ui.end_row();
                     });
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
