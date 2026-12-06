@@ -64,16 +64,25 @@ impl log::Log for Logger {
             return;
         }
         let line = LogLine {
-            time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+            time: chrono::Local::now()
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string(),
             level: record.level(),
             target: target.to_string(),
             message: record.args().to_string(),
         };
-        let text = format!("{} {:5} [{}] {}\n", line.time, line.level, line.target, line.message);
+        let text = format!(
+            "{} {:5} [{}] {}\n",
+            line.time, line.level, line.target, line.message
+        );
         let _ = std::io::stderr().write_all(text.as_bytes());
         if let Some((path, file)) = self.file.lock().as_mut() {
             let _ = file.write_all(text.as_bytes());
-            if file.metadata().map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(false) {
+            if file
+                .metadata()
+                .map(|m| m.len() > MAX_FILE_BYTES)
+                .unwrap_or(false)
+            {
                 let rotated = path.with_extension("log.1");
                 let _ = fs::rename(&*path, rotated);
                 if let Ok(f) = OpenOptions::new().create(true).append(true).open(&*path) {
@@ -95,14 +104,25 @@ static BUFFER: OnceLock<Arc<LogBuffer>> = OnceLock::new();
 
 /// Install the logger (once). Returns the shared buffer.
 pub fn init(level: log::LevelFilter, file: Option<PathBuf>) -> Arc<LogBuffer> {
-    let buffer = BUFFER.get_or_init(|| Arc::new(LogBuffer::default())).clone();
+    let buffer = BUFFER
+        .get_or_init(|| Arc::new(LogBuffer::default()))
+        .clone();
     let opened = file.and_then(|p| {
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        OpenOptions::new().create(true).append(true).open(&p).ok().map(|f| (p, f))
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .ok()
+            .map(|f| (p, f))
     });
-    let logger = Logger { level, buffer: buffer.clone(), file: Mutex::new(opened) };
+    let logger = Logger {
+        level,
+        buffer: buffer.clone(),
+        file: Mutex::new(opened),
+    };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(level);
     }
@@ -111,7 +131,9 @@ pub fn init(level: log::LevelFilter, file: Option<PathBuf>) -> Arc<LogBuffer> {
 
 /// The shared buffer (creating an empty one if logging was never initialized).
 pub fn buffer() -> Arc<LogBuffer> {
-    BUFFER.get_or_init(|| Arc::new(LogBuffer::default())).clone()
+    BUFFER
+        .get_or_init(|| Arc::new(LogBuffer::default()))
+        .clone()
 }
 
 /// Where log files are kept.

@@ -40,9 +40,21 @@ pub enum ShowEnabled {
 }
 
 impl ShowEnabled {
-    pub const SHOW_CHOICES: [ShowEnabled; 5] = [ShowEnabled::Never, ShowEnabled::OnAir, ShowEnabled::Master, ShowEnabled::Custom, ShowEnabled::Always];
-    pub const TRACK_CHOICES: [ShowEnabled; 6] =
-        [ShowEnabled::Default, ShowEnabled::Never, ShowEnabled::OnAir, ShowEnabled::Master, ShowEnabled::Custom, ShowEnabled::Always];
+    pub const SHOW_CHOICES: [ShowEnabled; 5] = [
+        ShowEnabled::Never,
+        ShowEnabled::OnAir,
+        ShowEnabled::Master,
+        ShowEnabled::Custom,
+        ShowEnabled::Always,
+    ];
+    pub const TRACK_CHOICES: [ShowEnabled; 6] = [
+        ShowEnabled::Default,
+        ShowEnabled::Never,
+        ShowEnabled::OnAir,
+        ShowEnabled::Master,
+        ShowEnabled::Custom,
+        ShowEnabled::Always,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             ShowEnabled::Default => "Default",
@@ -103,7 +115,11 @@ pub struct EventSpec {
 
 impl Default for EventSpec {
     fn default() -> Self {
-        EventSpec { message: EventMessage::None, note: 127, channel: 1 }
+        EventSpec {
+            message: EventMessage::None,
+            note: 127,
+            channel: 1,
+        }
     }
 }
 
@@ -134,9 +150,21 @@ impl Default for ShowCue {
             start: 1,
             end: 2,
             hue: 0.0,
-            entered: EventSpec { message: EventMessage::None, note: 1, channel: 1 },
-            started_on_beat: EventSpec { message: EventMessage::None, note: 2, channel: 1 },
-            started_late: EventSpec { message: EventMessage::Same, note: 3, channel: 1 },
+            entered: EventSpec {
+                message: EventMessage::None,
+                note: 1,
+                channel: 1,
+            },
+            started_on_beat: EventSpec {
+                message: EventMessage::None,
+                note: 2,
+                channel: 1,
+            },
+            started_late: EventSpec {
+                message: EventMessage::Same,
+                note: 3,
+                channel: 1,
+            },
             expressions: BTreeMap::new(),
             legacy_expressions: BTreeMap::new(),
         }
@@ -214,7 +242,14 @@ pub struct Show {
 
 impl Default for Show {
     fn default() -> Self {
-        Show { version: 3, enabled: ShowEnabled::Always, tracks: BTreeMap::new(), expressions: BTreeMap::new(), legacy_expressions: BTreeMap::new(), triggers: Vec::new() }
+        Show {
+            version: 3,
+            enabled: ShowEnabled::Always,
+            tracks: BTreeMap::new(),
+            expressions: BTreeMap::new(),
+            legacy_expressions: BTreeMap::new(),
+            triggers: Vec::new(),
+        }
     }
 }
 
@@ -245,9 +280,21 @@ fn edn_strings(e: Option<&Edn>) -> BTreeMap<String, String> {
 fn edn_event(e: Option<&Edn>, default: EventSpec) -> EventSpec {
     let Some(e) = e else { return default };
     EventSpec {
-        message: e.get("message").and_then(Edn::as_str).map(EventMessage::from_label).unwrap_or(default.message),
-        note: e.get("note").and_then(Edn::as_i64).map(|n| n.clamp(0, 127) as u8).unwrap_or(default.note),
-        channel: e.get("channel").and_then(Edn::as_i64).map(|n| n.clamp(1, 16) as u8).unwrap_or(default.channel),
+        message: e
+            .get("message")
+            .and_then(Edn::as_str)
+            .map(EventMessage::from_label)
+            .unwrap_or(default.message),
+        note: e
+            .get("note")
+            .and_then(Edn::as_i64)
+            .map(|n| n.clamp(0, 127) as u8)
+            .unwrap_or(default.note),
+        channel: e
+            .get("channel")
+            .and_then(Edn::as_i64)
+            .map(|n| n.clamp(1, 16) as u8)
+            .unwrap_or(default.channel),
     }
 }
 
@@ -275,24 +322,35 @@ impl Show {
     pub fn add_track(&mut self, data: &TrackData) -> Option<String> {
         let signature = data.signature.clone()?;
         let md = data.metadata.as_ref()?;
-        let label = |i: &Option<beat_link::data::SearchableItem>| i.as_ref().map(|x| x.label.clone());
-        self.tracks.entry(signature.clone()).or_insert_with(|| ShowTrack {
-            signature: signature.clone(),
-            metadata: ShowTrackMetadata {
-                title: md.title.clone(),
-                artist: label(&md.artist),
-                album: label(&md.album),
-                genre: label(&md.genre),
-                key: label(&md.key),
-                duration: md.duration,
-                tempo: md.tempo,
-                comment: md.comment.clone(),
-            },
-            enabled: ShowEnabled::Default,
-            loaded: EventSpec { message: EventMessage::None, note: 126, channel: 1 },
-            playing: EventSpec { message: EventMessage::None, note: 127, channel: 1 },
-            ..Default::default()
-        });
+        let label =
+            |i: &Option<beat_link::data::SearchableItem>| i.as_ref().map(|x| x.label.clone());
+        self.tracks
+            .entry(signature.clone())
+            .or_insert_with(|| ShowTrack {
+                signature: signature.clone(),
+                metadata: ShowTrackMetadata {
+                    title: md.title.clone(),
+                    artist: label(&md.artist),
+                    album: label(&md.album),
+                    genre: label(&md.genre),
+                    key: label(&md.key),
+                    duration: md.duration,
+                    tempo: md.tempo,
+                    comment: md.comment.clone(),
+                },
+                enabled: ShowEnabled::Default,
+                loaded: EventSpec {
+                    message: EventMessage::None,
+                    note: 126,
+                    channel: 1,
+                },
+                playing: EventSpec {
+                    message: EventMessage::None,
+                    note: 127,
+                    channel: 1,
+                },
+                ..Default::default()
+            });
         Some(signature)
     }
 }
@@ -312,16 +370,27 @@ pub fn import_bls(path: &Path) -> io::Result<Show> {
             Err(e) => Err(io::Error::other(e)),
         }
     };
-    let contents = read("contents.edn")?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing contents.edn"))?;
+    let contents = read("contents.edn")?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing contents.edn"))?;
     let root = parse_edn(&contents).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut show = Show::default();
-    show.enabled = root.get("enabled").and_then(Edn::as_str).and_then(ShowEnabled::from_label).unwrap_or(ShowEnabled::Always);
+    show.enabled = root
+        .get("enabled")
+        .and_then(Edn::as_str)
+        .and_then(ShowEnabled::from_label)
+        .unwrap_or(ShowEnabled::Always);
     show.legacy_expressions = edn_strings(root.get("expressions"));
-    show.expressions = show.legacy_expressions.iter().map(|(k, v)| (k.clone(), stub(v))).collect();
+    show.expressions = show
+        .legacy_expressions
+        .iter()
+        .map(|(k, v)| (k.clone(), stub(v)))
+        .collect();
     if let Some(triggers) = root.get("triggers").and_then(Edn::as_seq) {
         show.triggers = triggers.iter().map(crate::legacy::import_trigger).collect();
     }
-    let names: Vec<String> = (0..zip.len()).filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string())).collect();
+    let names: Vec<String> = (0..zip.len())
+        .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
+        .collect();
     let mut read = |name: &str| -> io::Result<Option<String>> {
         match zip.by_name(name) {
             Ok(mut f) => {
@@ -333,7 +402,12 @@ pub fn import_bls(path: &Path) -> io::Result<Show> {
         }
     };
     for name in names {
-        let Some(signature) = name.strip_prefix("tracks/").and_then(|r| r.strip_suffix("/contents.edn")) else { continue };
+        let Some(signature) = name
+            .strip_prefix("tracks/")
+            .and_then(|r| r.strip_suffix("/contents.edn"))
+        else {
+            continue;
+        };
         let Some(text) = read(&name)? else { continue };
         let t = parse_edn(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let md_text = read(&format!("tracks/{signature}/metadata.edn"))?.unwrap_or_default();
@@ -341,31 +415,59 @@ pub fn import_bls(path: &Path) -> io::Result<Show> {
         let mut track = ShowTrack {
             signature: signature.to_string(),
             metadata: ShowTrackMetadata {
-                title: md.get("title").and_then(Edn::as_str).unwrap_or("").to_string(),
+                title: md
+                    .get("title")
+                    .and_then(Edn::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 artist: edn_opt_string(md.get("artist")),
                 album: edn_opt_string(md.get("album")),
                 genre: edn_opt_string(md.get("genre")),
                 key: edn_opt_string(md.get("key")),
                 duration: md.get("duration").and_then(Edn::as_i64).unwrap_or(0) as u32,
                 tempo: md.get("tempo").and_then(Edn::as_i64).unwrap_or(0) as u32,
-                comment: md.get("comment").and_then(Edn::as_str).unwrap_or("").to_string(),
+                comment: md
+                    .get("comment")
+                    .and_then(Edn::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             },
-            enabled: t.get("enabled").and_then(Edn::as_str).and_then(ShowEnabled::from_label).unwrap_or(ShowEnabled::Default),
-            midi_device: t.get("midi-device").and_then(|d| d.get("full-name")).and_then(Edn::as_str).map(|s| s.trim_start_matches("CoreMIDI4J - ").to_string()),
+            enabled: t
+                .get("enabled")
+                .and_then(Edn::as_str)
+                .and_then(ShowEnabled::from_label)
+                .unwrap_or(ShowEnabled::Default),
+            midi_device: t
+                .get("midi-device")
+                .and_then(|d| d.get("full-name"))
+                .and_then(Edn::as_str)
+                .map(|s| s.trim_start_matches("CoreMIDI4J - ").to_string()),
             loaded: EventSpec {
-                message: t.get("loaded-message").and_then(Edn::as_str).map(EventMessage::from_label).unwrap_or_default(),
+                message: t
+                    .get("loaded-message")
+                    .and_then(Edn::as_str)
+                    .map(EventMessage::from_label)
+                    .unwrap_or_default(),
                 note: t.get("loaded-note").and_then(Edn::as_i64).unwrap_or(126) as u8,
                 channel: t.get("loaded-channel").and_then(Edn::as_i64).unwrap_or(1) as u8,
             },
             playing: EventSpec {
-                message: t.get("playing-message").and_then(Edn::as_str).map(EventMessage::from_label).unwrap_or_default(),
+                message: t
+                    .get("playing-message")
+                    .and_then(Edn::as_str)
+                    .map(EventMessage::from_label)
+                    .unwrap_or_default(),
                 note: t.get("playing-note").and_then(Edn::as_i64).unwrap_or(127) as u8,
                 channel: t.get("playing-channel").and_then(Edn::as_i64).unwrap_or(1) as u8,
             },
             ..Default::default()
         };
         track.legacy_expressions = edn_strings(t.get("expressions"));
-        track.expressions = track.legacy_expressions.iter().map(|(k, v)| (k.clone(), stub(v))).collect();
+        track.expressions = track
+            .legacy_expressions
+            .iter()
+            .map(|(k, v)| (k.clone(), stub(v)))
+            .collect();
         if let Some(Edn::Map(cues)) = t.get("cues").and_then(|c| c.get("cues")) {
             for (_, c) in cues {
                 let legacy = edn_strings(c.get("expressions"));
@@ -376,7 +478,11 @@ pub fn import_bls(path: &Path) -> io::Result<Show> {
                         Some(v) => v.as_str().unwrap_or("").to_string(),
                         None => String::new(),
                     },
-                    comment: c.get("comment").and_then(Edn::as_str).unwrap_or("").to_string(),
+                    comment: c
+                        .get("comment")
+                        .and_then(Edn::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     start: c.get("start").and_then(Edn::as_i64).unwrap_or(1),
                     end: c.get("end").and_then(Edn::as_i64).unwrap_or(2),
                     hue: match c.get("hue") {
@@ -384,9 +490,18 @@ pub fn import_bls(path: &Path) -> io::Result<Show> {
                         Some(Edn::Int(i)) => *i as f64,
                         _ => 0.0,
                     },
-                    entered: edn_event(events.and_then(|e| e.get("entered")), ShowCue::default().entered),
-                    started_on_beat: edn_event(events.and_then(|e| e.get("started-on-beat")), ShowCue::default().started_on_beat),
-                    started_late: edn_event(events.and_then(|e| e.get("started-late")), ShowCue::default().started_late),
+                    entered: edn_event(
+                        events.and_then(|e| e.get("entered")),
+                        ShowCue::default().entered,
+                    ),
+                    started_on_beat: edn_event(
+                        events.and_then(|e| e.get("started-on-beat")),
+                        ShowCue::default().started_on_beat,
+                    ),
+                    started_late: edn_event(
+                        events.and_then(|e| e.get("started-late")),
+                        ShowCue::default().started_late,
+                    ),
                     expressions: legacy.iter().map(|(k, v)| (k.clone(), stub(v))).collect(),
                     legacy_expressions: legacy,
                 });
@@ -452,7 +567,12 @@ pub struct ShowRunner {
 }
 
 impl ShowRunner {
-    pub fn new(show: Show, path: Option<PathBuf>, expressions: Arc<ExpressionEngine>, outputs: Arc<Outputs>) -> Arc<ShowRunner> {
+    pub fn new(
+        show: Show,
+        path: Option<PathBuf>,
+        expressions: Arc<ExpressionEngine>,
+        outputs: Arc<Outputs>,
+    ) -> Arc<ShowRunner> {
         let runner = Arc::new(ShowRunner {
             path,
             show: RwLock::new(show),
@@ -472,7 +592,11 @@ impl ShowRunner {
     }
 
     pub fn title(&self) -> String {
-        self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled Show".into())
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled Show".into())
     }
 
     /// Recompile all track and cue expressions (after editing).
@@ -483,14 +607,24 @@ impl ShowRunner {
             let rt = runtime.entry(sig.clone()).or_default();
             rt.compiled.clear();
             for (kind, title) in TRACK_EXPRESSIONS {
-                if let Ok(Some(c)) = self.expressions.compile(track.expressions.get(*kind).map(String::as_str).unwrap_or(""), &format!("{} {}", track.metadata.title, title)) {
+                if let Ok(Some(c)) = self.expressions.compile(
+                    track
+                        .expressions
+                        .get(*kind)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    &format!("{} {}", track.metadata.title, title),
+                ) {
                     rt.compiled.insert(kind.to_string(), c);
                 }
             }
             for cue in &track.cues {
                 for (kind, title) in CUE_EXPRESSIONS {
                     let src = cue.expressions.get(*kind).map(String::as_str).unwrap_or("");
-                    match self.expressions.compile(src, &format!("Cue \"{}\" {}", cue.comment, title)) {
+                    match self
+                        .expressions
+                        .compile(src, &format!("Cue \"{}\" {}", cue.comment, title))
+                    {
                         Ok(Some(c)) => {
                             rt.compiled.insert(format!("cue:{}:{}", cue.uuid, kind), c);
                         }
@@ -507,14 +641,23 @@ impl ShowRunner {
         std::mem::take(&mut *self.events.lock())
     }
 
-    fn context(&self, sig: &str, cue: Option<&ShowCue>, status: Option<Arc<CdjStatus>>, locals: Store) -> Context {
+    fn context(
+        &self,
+        sig: &str,
+        cue: Option<&ShowCue>,
+        status: Option<Arc<CdjStatus>>,
+        locals: Store,
+    ) -> Context {
         let show = self.show.read();
         let mut extra = BTreeMap::new();
         if let Some(track) = show.tracks.get(sig) {
             let mut t = Map::new();
             t.insert("signature".into(), sig.to_string().into());
             t.insert("title".into(), track.metadata.title.clone().into());
-            t.insert("artist".into(), track.metadata.artist.clone().unwrap_or_default().into());
+            t.insert(
+                "artist".into(),
+                track.metadata.artist.clone().unwrap_or_default().into(),
+            );
             extra.insert("track".into(), Dynamic::from_map(t));
         }
         if let Some(cue) = cue {
@@ -525,11 +668,26 @@ impl ShowRunner {
             c.insert("end".into(), cue.end.into());
             extra.insert("cue".into(), Dynamic::from_map(c));
         }
-        extra.insert("show_locals".into(), Dynamic::from(self.show_locals.clone()));
-        Context { status: status.map(StatusValue::Cdj).unwrap_or_default(), track: None, position_ms: None, locals: Some(locals), extra }
+        extra.insert(
+            "show_locals".into(),
+            Dynamic::from(self.show_locals.clone()),
+        );
+        Context {
+            status: status.map(StatusValue::Cdj).unwrap_or_default(),
+            track: None,
+            position_ms: None,
+            locals: Some(locals),
+            extra,
+        }
     }
 
-    fn run_track_expression(&self, sig: &str, kind: &str, cue: Option<&ShowCue>, status: Option<Arc<CdjStatus>>) {
+    fn run_track_expression(
+        &self,
+        sig: &str,
+        kind: &str,
+        cue: Option<&ShowCue>,
+        status: Option<Arc<CdjStatus>>,
+    ) {
         let key = match cue {
             Some(c) => format!("cue:{}:{}", c.uuid, kind),
             None => kind.to_string(),
@@ -550,10 +708,24 @@ impl ShowRunner {
     fn send_event(&self, device: &Option<String>, spec: EventSpec, on: bool) {
         let Some(device) = device else { return };
         let r = match (spec.message, on) {
-            (EventMessage::Note, true) => self.outputs.midi.note_on(device, spec.note, 127, spec.channel),
-            (EventMessage::Note, false) => self.outputs.midi.note_off(device, spec.note, spec.channel),
-            (EventMessage::Cc, true) => self.outputs.midi.control(device, spec.note, 127, spec.channel),
-            (EventMessage::Cc, false) => self.outputs.midi.control(device, spec.note, 0, spec.channel),
+            (EventMessage::Note, true) => {
+                self.outputs
+                    .midi
+                    .note_on(device, spec.note, 127, spec.channel)
+            }
+            (EventMessage::Note, false) => {
+                self.outputs.midi.note_off(device, spec.note, spec.channel)
+            }
+            (EventMessage::Cc, true) => {
+                self.outputs
+                    .midi
+                    .control(device, spec.note, 127, spec.channel)
+            }
+            (EventMessage::Cc, false) => {
+                self.outputs
+                    .midi
+                    .control(device, spec.note, 0, spec.channel)
+            }
             _ => Ok(()),
         };
         if let Err(e) = r {
@@ -564,8 +736,14 @@ impl ShowRunner {
     /// Is a track enabled for a player, given the show and track settings?
     fn track_enabled(&self, sig: &str, status: &CdjStatus) -> bool {
         let show = self.show.read();
-        let Some(track) = show.tracks.get(sig) else { return false };
-        let mode = if track.enabled == ShowEnabled::Default { show.enabled } else { track.enabled };
+        let Some(track) = show.tracks.get(sig) else {
+            return false;
+        };
+        let mode = if track.enabled == ShowEnabled::Default {
+            show.enabled
+        } else {
+            track.enabled
+        };
         match mode {
             ShowEnabled::Always => true,
             ShowEnabled::Never | ShowEnabled::Default => false,
@@ -579,7 +757,15 @@ impl ShowRunner {
                 };
                 drop(show);
                 compiled
-                    .map(|c| self.expressions.run(&c, &self.context(sig, None, Some(Arc::new(status.clone())), locals)).map(|v| crate::expressions::truthy(&v)).unwrap_or(false))
+                    .map(|c| {
+                        self.expressions
+                            .run(
+                                &c,
+                                &self.context(sig, None, Some(Arc::new(status.clone())), locals),
+                            )
+                            .map(|v| crate::expressions::truthy(&v))
+                            .unwrap_or(false)
+                    })
                     .unwrap_or(false)
             }
         }
@@ -587,8 +773,16 @@ impl ShowRunner {
 
     /// Update a player's state: what track it has (by signature), whether it plays,
     /// and its beat position. Fires the resulting events.
-    pub fn update_player(&self, player: u8, data: Option<&Arc<TrackData>>, status: Option<&Arc<CdjStatus>>, beat: Option<i64>) {
-        let signature = data.and_then(|d| d.signature.clone()).filter(|s| self.show.read().tracks.contains_key(s));
+    pub fn update_player(
+        &self,
+        player: u8,
+        data: Option<&Arc<TrackData>>,
+        status: Option<&Arc<CdjStatus>>,
+        beat: Option<i64>,
+    ) {
+        let signature = data
+            .and_then(|d| d.signature.clone())
+            .filter(|s| self.show.read().tracks.contains_key(s));
         let new_state = match (&signature, status) {
             (Some(sig), Some(st)) => Some(PlayerTrackState {
                 signature: sig.clone(),
@@ -597,7 +791,13 @@ impl ShowRunner {
                 beat: beat.or_else(|| st.beat_number().map(i64::from)),
                 status: Some(st.clone()),
             }),
-            (Some(sig), None) => Some(PlayerTrackState { signature: sig.clone(), playing: false, enabled: false, beat, status: None }),
+            (Some(sig), None) => Some(PlayerTrackState {
+                signature: sig.clone(),
+                playing: false,
+                enabled: false,
+                beat,
+                status: None,
+            }),
             _ => None,
         };
         let old_state = {
@@ -623,11 +823,22 @@ impl ShowRunner {
     }
 
     fn reconcile_track(&self, sig: &str, status: Option<Arc<CdjStatus>>) {
-        let Some(track) = self.show.read().tracks.get(sig).cloned() else { return };
-        let players: Vec<(u8, PlayerTrackState)> =
-            self.players.lock().iter().filter(|(_, s)| s.signature == sig).map(|(p, s)| (*p, s.clone())).collect();
+        let Some(track) = self.show.read().tracks.get(sig).cloned() else {
+            return;
+        };
+        let players: Vec<(u8, PlayerTrackState)> = self
+            .players
+            .lock()
+            .iter()
+            .filter(|(_, s)| s.signature == sig)
+            .map(|(p, s)| (*p, s.clone()))
+            .collect();
         let loaded: BTreeSet<u8> = players.iter().map(|(p, _)| *p).collect();
-        let playing: BTreeSet<u8> = players.iter().filter(|(_, s)| s.playing && s.enabled).map(|(p, _)| *p).collect();
+        let playing: BTreeSet<u8> = players
+            .iter()
+            .filter(|(_, s)| s.playing && s.enabled)
+            .map(|(p, _)| *p)
+            .collect();
 
         let (was_loaded, was_playing) = {
             let mut rt = self.runtime.lock();
@@ -651,43 +862,92 @@ impl ShowRunner {
         }
 
         for cue in &track.cues {
-            let inside: BTreeSet<u8> = players.iter().filter(|(_, s)| s.beat.map(|b| b >= cue.start && b < cue.end).unwrap_or(false)).map(|(p, _)| *p).collect();
+            let inside: BTreeSet<u8> = players
+                .iter()
+                .filter(|(_, s)| {
+                    s.beat
+                        .map(|b| b >= cue.start && b < cue.end)
+                        .unwrap_or(false)
+                })
+                .map(|(p, _)| *p)
+                .collect();
             let inside_playing: BTreeSet<u8> = inside.intersection(&playing).copied().collect();
             let (was_inside, was_inside_playing) = {
                 let mut rt = self.runtime.lock();
                 let r = rt.entry(sig.to_string()).or_default();
-                let a = r.cue_entered.insert(cue.uuid.clone(), inside.clone()).map(|s| !s.is_empty()).unwrap_or(false);
-                let b = r.cue_playing.insert(cue.uuid.clone(), inside_playing.clone()).map(|s| !s.is_empty()).unwrap_or(false);
+                let a = r
+                    .cue_entered
+                    .insert(cue.uuid.clone(), inside.clone())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                let b = r
+                    .cue_playing
+                    .insert(cue.uuid.clone(), inside_playing.clone())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
                 (a, b)
             };
             if !inside.is_empty() && !was_inside {
                 self.send_event(&track.midi_device, cue.entered, true);
-                self.events.lock().push(ShowEvent::CueEntered(sig.to_string(), cue.uuid.clone()));
+                self.events
+                    .lock()
+                    .push(ShowEvent::CueEntered(sig.to_string(), cue.uuid.clone()));
                 self.run_track_expression(sig, "entered", Some(cue), status.clone());
             }
             if !inside_playing.is_empty() && !was_inside_playing {
-                let on_beat = players.iter().any(|(p, s)| inside_playing.contains(p) && s.beat == Some(cue.start));
-                let spec = if on_beat || cue.started_late.message == EventMessage::Same { cue.started_on_beat } else { cue.started_late };
+                let on_beat = players
+                    .iter()
+                    .any(|(p, s)| inside_playing.contains(p) && s.beat == Some(cue.start));
+                let spec = if on_beat || cue.started_late.message == EventMessage::Same {
+                    cue.started_on_beat
+                } else {
+                    cue.started_late
+                };
                 self.send_event(&track.midi_device, spec, true);
-                self.runtime.lock().entry(sig.to_string()).or_default().cue_started_with.insert(cue.uuid.clone(), spec);
+                self.runtime
+                    .lock()
+                    .entry(sig.to_string())
+                    .or_default()
+                    .cue_started_with
+                    .insert(cue.uuid.clone(), spec);
                 if on_beat {
-                    self.events.lock().push(ShowEvent::CueStartedOnBeat(sig.to_string(), cue.uuid.clone()));
+                    self.events.lock().push(ShowEvent::CueStartedOnBeat(
+                        sig.to_string(),
+                        cue.uuid.clone(),
+                    ));
                     self.run_track_expression(sig, "started-on-beat", Some(cue), status.clone());
                 } else {
-                    self.events.lock().push(ShowEvent::CueStartedLate(sig.to_string(), cue.uuid.clone()));
-                    let kind = if cue.expressions.contains_key("started-late") { "started-late" } else { "started-on-beat" };
+                    self.events
+                        .lock()
+                        .push(ShowEvent::CueStartedLate(sig.to_string(), cue.uuid.clone()));
+                    let kind = if cue.expressions.contains_key("started-late") {
+                        "started-late"
+                    } else {
+                        "started-on-beat"
+                    };
                     self.run_track_expression(sig, kind, Some(cue), status.clone());
                 }
             }
             if inside_playing.is_empty() && was_inside_playing {
-                let spec = self.runtime.lock().entry(sig.to_string()).or_default().cue_started_with.remove(&cue.uuid).unwrap_or(cue.started_on_beat);
+                let spec = self
+                    .runtime
+                    .lock()
+                    .entry(sig.to_string())
+                    .or_default()
+                    .cue_started_with
+                    .remove(&cue.uuid)
+                    .unwrap_or(cue.started_on_beat);
                 self.send_event(&track.midi_device, spec, false);
-                self.events.lock().push(ShowEvent::CueEnded(sig.to_string(), cue.uuid.clone()));
+                self.events
+                    .lock()
+                    .push(ShowEvent::CueEnded(sig.to_string(), cue.uuid.clone()));
                 self.run_track_expression(sig, "ended", Some(cue), status.clone());
             }
             if inside.is_empty() && was_inside {
                 self.send_event(&track.midi_device, cue.entered, false);
-                self.events.lock().push(ShowEvent::CueExited(sig.to_string(), cue.uuid.clone()));
+                self.events
+                    .lock()
+                    .push(ShowEvent::CueExited(sig.to_string(), cue.uuid.clone()));
                 self.run_track_expression(sig, "exited", Some(cue), status.clone());
             }
         }
@@ -699,14 +959,20 @@ impl ShowRunner {
         }
         if !now_loaded && was_loaded {
             self.send_event(&track.midi_device, track.loaded, false);
-            self.events.lock().push(ShowEvent::Unloaded(sig.to_string()));
+            self.events
+                .lock()
+                .push(ShowEvent::Unloaded(sig.to_string()));
             self.run_track_expression(sig, "unloaded", None, status);
         }
     }
 
     /// Players that currently have a show track loaded.
     pub fn player_states(&self) -> BTreeMap<u8, PlayerTrackState> {
-        self.players.lock().iter().map(|(k, v)| (*k, v.clone())).collect()
+        self.players
+            .lock()
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
     }
 
     /// Shut the show down: unload everything and run shutdown expressions.
@@ -729,11 +995,25 @@ mod tests {
     use beat_link::packets::{CdjStatusBuilder, TrackType};
 
     fn data(sig: &str) -> Arc<TrackData> {
-        Arc::new(TrackData { signature: Some(sig.into()), ..Default::default() })
+        Arc::new(TrackData {
+            signature: Some(sig.into()),
+            ..Default::default()
+        })
     }
 
     fn status(playing: bool, beat: u32) -> Arc<CdjStatus> {
-        Arc::new(CdjStatusBuilder { device_number: 1, playing, beat_number: Some(beat), track_type: TrackType::Rekordbox, rekordbox_id: 1, bpm: 12000, ..Default::default() }.build())
+        Arc::new(
+            CdjStatusBuilder {
+                device_number: 1,
+                playing,
+                beat_number: Some(beat),
+                track_type: TrackType::Rekordbox,
+                rekordbox_id: 1,
+                bpm: 12000,
+                ..Default::default()
+            }
+            .build(),
+        )
     }
 
     fn runner() -> Arc<ShowRunner> {
@@ -743,17 +1023,47 @@ mod tests {
             signature: "abc".into(),
             enabled: ShowEnabled::Default,
             midi_device: Some("Show".into()),
-            loaded: EventSpec { message: EventMessage::Note, note: 126, channel: 1 },
-            playing: EventSpec { message: EventMessage::Note, note: 127, channel: 1 },
+            loaded: EventSpec {
+                message: EventMessage::Note,
+                note: 126,
+                channel: 1,
+            },
+            playing: EventSpec {
+                message: EventMessage::Note,
+                note: 127,
+                channel: 1,
+            },
             ..Default::default()
         };
-        let mut cue = ShowCue { uuid: "c1".into(), comment: "drop".into(), start: 33, end: 41, ..Default::default() };
-        cue.entered = EventSpec { message: EventMessage::Cc, note: 20, channel: 2 };
-        cue.started_on_beat = EventSpec { message: EventMessage::Note, note: 40, channel: 2 };
-        cue.expressions.insert("started-on-beat".into(), "locals.increment(\"starts\");".into());
+        let mut cue = ShowCue {
+            uuid: "c1".into(),
+            comment: "drop".into(),
+            start: 33,
+            end: 41,
+            ..Default::default()
+        };
+        cue.entered = EventSpec {
+            message: EventMessage::Cc,
+            note: 20,
+            channel: 2,
+        };
+        cue.started_on_beat = EventSpec {
+            message: EventMessage::Note,
+            note: 40,
+            channel: 2,
+        };
+        cue.expressions.insert(
+            "started-on-beat".into(),
+            "locals.increment(\"starts\");".into(),
+        );
         track.cues.push(cue);
         show.tracks.insert("abc".into(), track);
-        ShowRunner::new(show, None, Arc::new(ExpressionEngine::new(outputs.clone())), outputs)
+        ShowRunner::new(
+            show,
+            None,
+            Arc::new(ExpressionEngine::new(outputs.clone())),
+            outputs,
+        )
     }
 
     #[test]
@@ -779,9 +1089,23 @@ mod tests {
                 ShowEvent::Unloaded("abc".into()),
             ]
         );
-        let starts = r.runtime.lock().get("abc").unwrap().locals.get("starts").as_int().unwrap();
+        let starts = r
+            .runtime
+            .lock()
+            .get("abc")
+            .unwrap()
+            .locals
+            .get("starts")
+            .as_int()
+            .unwrap();
         assert_eq!(starts, 1);
-        let midi: Vec<Vec<u8>> = r.outputs.midi.history().into_iter().map(|(_, b)| b).collect();
+        let midi: Vec<Vec<u8>> = r
+            .outputs
+            .midi
+            .history()
+            .into_iter()
+            .map(|(_, b)| b)
+            .collect();
         assert_eq!(midi[0], vec![0x90, 126, 127]);
         assert_eq!(midi[1], vec![0x90, 127, 127]);
         assert_eq!(midi[2], vec![0xb1, 20, 127]);
@@ -800,17 +1124,23 @@ mod tests {
 
     #[test]
     fn imports_java_show() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../doc/modules/ROOT/attachments/BreakBuddy.bls");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../doc/modules/ROOT/attachments/BreakBuddy.bls");
         if !path.exists() {
             return;
         }
         let show = Show::load(&path).unwrap();
-        let track = show.tracks.get("6c8139bd531a417999317a9d024d6d8ea6993507").unwrap();
+        let track = show
+            .tracks
+            .get("6c8139bd531a417999317a9d024d6d8ea6993507")
+            .unwrap();
         assert_eq!(track.metadata.title, "Concrete Angel (Original Mix)");
         assert_eq!(track.cues.len(), 3);
         assert_eq!(track.cues[0].start, 593);
         assert_eq!(track.cues[0].entered.message, EventMessage::Custom);
-        assert!(track.cues[0].legacy_expressions["entered"].contains("bb-load-track-on-other-player"));
+        assert!(
+            track.cues[0].legacy_expressions["entered"].contains("bb-load-track-on-other-player")
+        );
         assert!(show.legacy_expressions.contains_key("shared"));
         let json = serde_json::to_string(&show).unwrap();
         let back: Show = serde_json::from_str(&json).unwrap();

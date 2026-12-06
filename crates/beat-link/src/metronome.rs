@@ -52,7 +52,12 @@ impl Metronome {
     /// Create a metronome at 120 BPM in 4/4 time, starting now.
     pub fn new() -> Self {
         Self {
-            timeline: Mutex::new(Timeline { start: now_ms(), tempo: 120.0, beats_per_bar: 4, bars_per_phrase: 8 }),
+            timeline: Mutex::new(Timeline {
+                start: now_ms(),
+                tempo: 120.0,
+                beats_per_bar: 4,
+                bars_per_phrase: 8,
+            }),
         }
     }
 
@@ -154,7 +159,13 @@ pub struct Snapshot {
 impl Snapshot {
     /// Build a snapshot from raw values.
     pub fn new(instant: f64, start: f64, tempo: f64) -> Self {
-        Snapshot { instant, start, tempo, beats_per_bar: 4, bars_per_phrase: 8 }
+        Snapshot {
+            instant,
+            start,
+            tempo,
+            beats_per_bar: 4,
+            bars_per_phrase: 8,
+        }
     }
 
     /// The instant this snapshot describes.
@@ -204,7 +215,8 @@ impl Snapshot {
     }
     /// The phrase number (starting at 1).
     pub fn phrase(&self) -> i64 {
-        (self.beats_elapsed() / f64::from(self.beats_per_bar * self.bars_per_phrase)).floor() as i64 + 1
+        (self.beats_elapsed() / f64::from(self.beats_per_bar * self.bars_per_phrase)).floor() as i64
+            + 1
     }
     /// How far into the current phrase we are.
     pub fn phrase_phase(&self) -> f64 {
@@ -237,7 +249,12 @@ impl Snapshot {
     }
     /// Format as `bar.beat` like electro's `getMarker`.
     pub fn marker(&self) -> String {
-        format!("{}.{}.{}", self.phrase(), self.bar_within_phrase(), self.beat_within_bar())
+        format!(
+            "{}.{}.{}",
+            self.phrase(),
+            self.bar_within_phrase(),
+            self.beat_within_bar()
+        )
     }
 }
 

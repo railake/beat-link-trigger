@@ -28,7 +28,10 @@ pub fn monotonic_nanos() -> u64 {
 
 #[cfg(unix)]
 fn read_clock(id: libc::clockid_t) -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid, writable timespec and `id` is a clock the platform defines.
     let rc = unsafe { libc::clock_gettime(id, &mut ts) };
     if rc != 0 {

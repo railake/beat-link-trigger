@@ -19,7 +19,10 @@ pub struct ListenerSet<E> {
 
 impl<E> Default for ListenerSet<E> {
     fn default() -> Self {
-        ListenerSet { next: AtomicU64::new(1), listeners: RwLock::new(Vec::new()) }
+        ListenerSet {
+            next: AtomicU64::new(1),
+            listeners: RwLock::new(Vec::new()),
+        }
     }
 }
 
@@ -58,10 +61,17 @@ impl<E> ListenerSet<E> {
     /// Deliver an event to every listener. A panicking listener is logged and does
     /// not prevent delivery to the others (mirroring beat-link's catch-and-log).
     pub fn deliver(&self, event: &E) {
-        let snapshot: Vec<Callback<E>> = self.listeners.read().iter().map(|(_, f)| f.clone()).collect();
+        let snapshot: Vec<Callback<E>> = self
+            .listeners
+            .read()
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect();
         for f in snapshot {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(event))).is_err() {
-                log::warn!("Listener panicked while handling event; continuing with remaining listeners.");
+                log::warn!(
+                    "Listener panicked while handling event; continuing with remaining listeners."
+                );
             }
         }
     }
