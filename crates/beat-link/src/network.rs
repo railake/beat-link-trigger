@@ -312,11 +312,12 @@ pub fn ipv4_of(addr: &SocketAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// Returns true for errors that just mean a read timed out.
+/// Returns true for errors that just mean a read timed out, or was interrupted by
+/// a signal: either way the read loop should simply try again.
 pub fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
 }
 

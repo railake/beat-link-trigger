@@ -240,7 +240,8 @@ impl BeatGrid {
         if body.len() < 12 {
             return None;
         }
-        let n = bytes_to_number(body, 8, 4) as usize;
+        // The count comes from the file: never reserve more beats than the body holds.
+        let n = (bytes_to_number(body, 8, 4) as usize).min((body.len() - 12) / 8);
         let mut g = BeatGrid {
             beat_within_bar: Vec::with_capacity(n),
             bpm: Vec::with_capacity(n),

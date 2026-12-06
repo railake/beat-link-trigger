@@ -275,6 +275,7 @@ impl NfsClient {
                 self.socket.set_read_timeout(Some(left))?;
                 let (len, from) = match self.socket.recv_from(&mut buffer) {
                     Ok(received) => received,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e)
                         if matches!(
                             e.kind(),

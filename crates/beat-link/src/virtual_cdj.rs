@@ -154,15 +154,23 @@ fn next_sync_counter(largest: u32) -> u32 {
 
 /// Add one PSSI fragment (`number` of `last`, zero-based) to a deck's tracker,
 /// returning the reassembled data, minus trailing padding, once it is complete.
-/// Fragment 0 starts afresh, dropping leftovers from a transfer that lost its end.
+/// Fragment 0 starts afresh, dropping leftovers from a transfer that lost its end;
+/// later fragments with no start are ignored, and runaway transfers are dropped.
 fn add_pssi_fragment(
     tracker: &mut Vec<u8>,
     number: u8,
     last: u8,
     fragment: &[u8],
 ) -> Option<Vec<u8>> {
+    const MAX_PSSI_BYTES: usize = 64 * 1024;
     if number == 0 {
         tracker.clear();
+    } else if tracker.is_empty() {
+        return None;
+    }
+    if tracker.len() + fragment.len() > MAX_PSSI_BYTES {
+        tracker.clear();
+        return None;
     }
     tracker.extend_from_slice(fragment);
     if number != last {
@@ -544,6 +552,14 @@ impl VirtualCdj {
                 }
             });
         let w = self.me.clone();
+        self.device_finder
+            .device_lost
+            .add(move |a: &DeviceAnnouncement| {
+                if let Some(v) = w.upgrade() {
+                    v.forget_device(a.address, a.number);
+                }
+            });
+        let w = self.me.clone();
         self.device_finder.lifecycle.add(move |started| {
             if !*started {
                 if let Some(v) = w.upgrade() {
@@ -812,10 +828,19 @@ impl VirtualCdj {
             ka[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4]
                 .copy_from_slice(&interface.address.octets());
         }
-        let socket = Arc::new(network::bind_udp(SocketAddrV4::new(
+        let socket = match network::bind_udp(SocketAddrV4::new(
             interface.address,
             self.device_finder.config().ports.update,
-        ))?);
+        )) {
+            Ok(socket) => Arc::new(socket),
+            Err(e) => {
+                // Undo the lighting-mode keep-alive, or the next start would pose
+                // as rekordbox and request its device number.
+                self.restore_keep_alive();
+                *self.mode.lock() = CompatibilityMode::Standard;
+                return Err(e.into());
+            }
+        };
         // Make sure our broadcasts leave through the DJ Link interface even when other
         // interfaces share its subnet (as every link-local interface does).
         if let Err(e) = network::pin_to_interface(&socket, &interface) {
@@ -1792,6 +1817,20 @@ impl VirtualCdj {
         }
     }
 
+    /// Drop what we know of a device that has left the network, so its last status
+    /// (and its claim to be tempo master) does not outlive it.
+    fn forget_device(&self, address: Ipv4Addr, number: u8) {
+        self.updates
+            .write()
+            .retain(|k, _| !(k.address == address && k.number == number));
+        let was_master = self
+            .tempo_master()
+            .is_some_and(|m| m.address() == address && m.device_number() == number);
+        if was_master {
+            self.set_tempo_master(None);
+        }
+    }
+
     fn set_tempo_master(&self, new_master: Option<DeviceUpdate>) {
         let changed = {
             let mut guard = self.tempo_master.write();
@@ -1847,12 +1886,14 @@ impl VirtualCdj {
         result
     }
 
-    /// The latest status from a device number.
+    /// The latest status from a device number (the newest, should the number have
+    /// moved to another address).
     pub fn latest_status_for_number(&self, number: u8) -> Option<DeviceUpdate> {
         self.updates
             .read()
             .values()
-            .find(|u| u.device_number() == number)
+            .filter(|u| u.device_number() == number)
+            .max_by_key(|u| u.timestamp())
             .cloned()
     }
 
@@ -2824,6 +2865,29 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_leaves_takes_its_status_and_master_role_with_it() {
+        let (finder, vcdj) = loopback_cdj(48190, VirtualCdjSettings::default());
+        let status = crate::packets::CdjStatusBuilder {
+            device_number: 1,
+            master: true,
+            ..Default::default()
+        }
+        .build();
+        let address = status.address();
+        vcdj.process_update(DeviceUpdate::Cdj(Arc::new(status)));
+        assert!(vcdj.tempo_master().is_some());
+        assert!(vcdj.latest_status_for_number(1).is_some());
+
+        vcdj.forget_device(address, 2);
+        assert!(vcdj.tempo_master().is_some(), "another device's loss changes nothing");
+
+        vcdj.forget_device(address, 1);
+        assert!(vcdj.tempo_master().is_none());
+        assert!(vcdj.latest_status_for_number(1).is_none());
+        finder.stop();
+    }
+
+    #[test]
     fn stale_state_from_a_late_update_does_not_survive_a_restart() {
         let (finder, vcdj) = loopback_cdj(48150, VirtualCdjSettings::default());
         finder.process_announcement(player(1, 0));
@@ -2892,6 +2956,17 @@ mod tests {
         );
         assert!(tracker.is_empty());
         assert_eq!(add_pssi_fragment(&mut tracker, 0, 0, &[9]), Some(vec![9]));
+        // A transfer whose start was lost is ignored rather than returned short.
+        let mut tracker = Vec::new();
+        assert_eq!(add_pssi_fragment(&mut tracker, 1, 2, &[3, 4]), None);
+        assert_eq!(add_pssi_fragment(&mut tracker, 2, 2, &[5]), None);
+        assert!(tracker.is_empty());
+        // Fragments that never end are dropped once they pass the cap.
+        assert_eq!(add_pssi_fragment(&mut tracker, 0, 200, &[1; 2048]), None);
+        for n in 1..200 {
+            assert_eq!(add_pssi_fragment(&mut tracker, n, 200, &[1; 2048]), None);
+        }
+        assert!(tracker.len() <= 64 * 1024);
     }
 
     #[test]

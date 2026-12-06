@@ -30,6 +30,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// The most we read of one entry of a metadata archive. Real entries (databases,
+/// analysis files) are far smaller; this stops a damaged or hostile archive that
+/// claims, or inflates to, gigabytes from exhausting memory.
+const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+
 /// The device name the Opus Quad announces.
 pub const OPUS_NAME: &str = crate::packets::OPUS_NAME;
 /// Number of USB slots on the Opus Quad.
@@ -99,9 +104,9 @@ impl Archive {
             .iter()
             .chain(self.names.get(&trimmed.to_lowercase()))
         {
-            if let Ok(mut f) = zip.by_name(name) {
-                let mut buf = Vec::with_capacity(f.size() as usize);
-                if f.read_to_end(&mut buf).is_ok() {
+            if let Ok(f) = zip.by_name(name) {
+                let mut buf = Vec::with_capacity(f.size().min(MAX_ENTRY_BYTES) as usize);
+                if f.take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_ok() {
                     return Some(buf);
                 }
             }
@@ -513,9 +518,9 @@ impl MetadataArchives {
             .collect();
         let mut read_entry = |name: &str| -> Option<Vec<u8>> {
             let real = names.get(&name.to_lowercase())?.clone();
-            let mut f = zip.by_name(&real).ok()?;
+            let f = zip.by_name(&real).ok()?;
             let mut buf = Vec::new();
-            f.read_to_end(&mut buf).ok()?;
+            f.take(MAX_ENTRY_BYTES).read_to_end(&mut buf).ok()?;
             Some(buf)
         };
 
