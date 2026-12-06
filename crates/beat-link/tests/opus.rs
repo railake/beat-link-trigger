@@ -150,16 +150,25 @@ fn rekordbox_lighting_mode_matches_tracks_by_phrase_analysis() {
     let blm = dir.join("usb.blm");
     archive::create_archive(&usb, &blm, |_, _| true).unwrap();
 
-    let ports = Ports { announcement: 48000, beat: 48001, update: 48002 };
+    let ports = Ports {
+        announcement: 48000,
+        beat: 48001,
+        update: 48002,
+    };
     let link = ProDjLink::new(network(ports, OBSERVER));
     let info = link.archives.attach(2, &blm).unwrap();
     assert_eq!(info.database, ArchiveDatabase::DeviceSql);
 
     // Watch what we broadcast, standing in for the rest of the network.
-    let observer_announcements = network::bind_udp(SocketAddrV4::new(OBSERVER, ports.announcement)).unwrap();
-    observer_announcements.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let observer_announcements =
+        network::bind_udp(SocketAddrV4::new(OBSERVER, ports.announcement)).unwrap();
+    observer_announcements
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     let observer_updates = network::bind_udp(SocketAddrV4::new(OBSERVER, ports.update)).unwrap();
-    observer_updates.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    observer_updates
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     let lighting_requested = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -168,7 +177,11 @@ fn rekordbox_lighting_mode_matches_tracks_by_phrase_analysis() {
             let mut buf = [0u8; 1500];
             while r.load(Ordering::SeqCst) {
                 if let Ok((len, _)) = observer_updates.recv_from(&mut buf) {
-                    if len == 296 && buf[0x0a] == 0x11 && &buf[0x0b..0x14] == b"rekordbox" && buf[0x2c..0x30] == US.octets() {
+                    if len == 296
+                        && buf[0x0a] == 0x11
+                        && &buf[0x0b..0x14] == b"rekordbox"
+                        && buf[0x2c..0x30] == US.octets()
+                    {
                         requested.store(true, Ordering::SeqCst);
                     }
                 }
@@ -182,7 +195,11 @@ fn rekordbox_lighting_mode_matches_tracks_by_phrase_analysis() {
             let mut buf = [0u8; 1500];
             while r.load(Ordering::SeqCst) {
                 if let Ok((len, _)) = observer_announcements.recv_from(&mut buf) {
-                    if len == 0x36 && buf[0x0a] == 0x06 && &buf[0x0c..0x15] == b"rekordbox" && buf[0x24] == 0x17 {
+                    if len == 0x36
+                        && buf[0x0a] == 0x06
+                        && &buf[0x0c..0x15] == b"rekordbox"
+                        && buf[0x24] == 0x17
+                    {
                         seen.store(true, Ordering::SeqCst);
                     }
                 }
@@ -194,20 +211,32 @@ fn rekordbox_lighting_mode_matches_tracks_by_phrase_analysis() {
     // only sends status once asked by a rekordbox lighting request, and answers PSSI
     // requests with the phrase analysis of the loaded track.
     let opus = Arc::new(network::bind_udp(SocketAddrV4::new(OPUS, ports.update)).unwrap());
-    opus.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    opus.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
     let pssi_requests = Arc::new(AtomicU32::new(0));
     {
-        let (opus, r, requested, pssi_requests) = (opus.clone(), running.clone(), lighting_requested.clone(), pssi_requests.clone());
+        let (opus, r, requested, pssi_requests) = (
+            opus.clone(),
+            running.clone(),
+            lighting_requested.clone(),
+            pssi_requests.clone(),
+        );
         thread::spawn(move || {
             let announcer = UdpSocket::bind(SocketAddrV4::new(OPUS, 0)).unwrap();
             let mut packet_number = 0;
             let mut buf = [0u8; 1500];
             while r.load(Ordering::SeqCst) {
-                let _ = announcer.send_to(&opus_keep_alive(), SocketAddrV4::new(US, ports.announcement));
+                let _ = announcer.send_to(
+                    &opus_keep_alive(),
+                    SocketAddrV4::new(US, ports.announcement),
+                );
                 if requested.load(Ordering::SeqCst) {
                     packet_number += 1;
                     let zero_flags = packet_number % 4 == 0;
-                    let _ = opus.send_to(&opus_status(1, 31337, packet_number, zero_flags), SocketAddrV4::new(US, ports.update));
+                    let _ = opus.send_to(
+                        &opus_status(1, 31337, packet_number, zero_flags),
+                        SocketAddrV4::new(US, ports.update),
+                    );
                 }
                 while let Ok((len, from)) = opus.recv_from(&mut buf) {
                     if len == 0x2c && buf[0x0a] == 0x55 && &buf[0x0b..0x14] == b"rekordbox" {
@@ -229,28 +258,46 @@ fn rekordbox_lighting_mode_matches_tracks_by_phrase_analysis() {
     assert!(link.archives.is_active());
     assert_eq!(link.virtual_cdj.device_number(), 0x17);
     assert_eq!(link.virtual_cdj.device_name(), "rekordbox");
-    assert!(link.virtual_cdj.set_sending_status(true).is_err(), "cannot send status posing as rekordbox");
+    assert!(
+        link.virtual_cdj.set_sending_status(true).is_err(),
+        "cannot send status posing as rekordbox"
+    );
 
     // The four decks are fanned out of the single Opus Quad announcement.
-    assert!(wait_for(Duration::from_secs(3), || link.device_finder.current_devices().len() == 4));
-    assert!(wait_for(Duration::from_secs(3), || announced_as_rekordbox.load(Ordering::SeqCst)));
-    assert!(wait_for(Duration::from_secs(3), || lighting_requested.load(Ordering::SeqCst)));
+    assert!(wait_for(Duration::from_secs(3), || link
+        .device_finder
+        .current_devices()
+        .len()
+        == 4));
+    assert!(wait_for(Duration::from_secs(3), || announced_as_rekordbox
+        .load(Ordering::SeqCst)));
+    assert!(wait_for(Duration::from_secs(3), || lighting_requested
+        .load(Ordering::SeqCst)));
 
     // Status arrives for deck 1; once the phrase analysis is matched, the track is
     // identified as track 3 in the archive for USB 2.
     assert!(wait_for(Duration::from_secs(5), || {
-        link.virtual_cdj.latest_cdj_status(1).is_some_and(|s| s.rekordbox_id == 3 && s.track_source_player == 2)
+        link.virtual_cdj
+            .latest_cdj_status(1)
+            .is_some_and(|s| s.rekordbox_id == 3 && s.track_source_player == 2)
     }));
     assert!(pssi_requests.load(Ordering::SeqCst) >= 1);
     let status = link.virtual_cdj.latest_cdj_status(1).unwrap();
     assert_eq!(status.track_source_slot, TrackSourceSlot::UsbSlot);
-    assert!(status.is_local_usb_loaded(), "an archive is attached for the slot");
+    assert!(
+        status.is_local_usb_loaded(),
+        "an archive is attached for the slot"
+    );
     // Packets with zeroed flags have them recovered from the last good packet.
     assert!(wait_for(Duration::from_secs(3), || {
-        link.virtual_cdj.latest_cdj_status(1).is_some_and(|s| s.status_flags_replayed && s.is_playing())
+        link.virtual_cdj
+            .latest_cdj_status(1)
+            .is_some_and(|s| s.status_flags_replayed && s.is_playing())
     }));
 
-    let (player, data) = rx.recv_timeout(Duration::from_secs(10)).expect("archive metadata delivered");
+    let (player, data) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("archive metadata delivered");
     assert_eq!(player, 1);
     let md = data.metadata.as_ref().unwrap();
     assert_eq!(md.title, "Archived Track 3");
@@ -260,14 +307,21 @@ fn rekordbox_lighting_mode_matches_tracks_by_phrase_analysis() {
 
     // Removing the archive forgets the track data.
     link.archives.detach(2);
-    assert!(wait_for(Duration::from_secs(3), || link.metadata_finder.latest_track_data(1).is_none()));
+    assert!(wait_for(Duration::from_secs(3), || link
+        .metadata_finder
+        .latest_track_data(1)
+        .is_none()));
 
     running.store(false, Ordering::SeqCst);
     link.go_offline();
     assert!(!link.is_online());
     assert_eq!(link.virtual_cdj.mode(), CompatibilityMode::Standard);
     assert!(!link.archives.is_active());
-    assert_eq!(link.virtual_cdj.device_name(), "Rust Trigger", "normal keep-alive restored");
+    assert_eq!(
+        link.virtual_cdj.device_name(),
+        "Rust Trigger",
+        "normal keep-alive restored"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -281,10 +335,17 @@ fn device_library_plus_mode_looks_up_ids_in_the_database() {
     let blm = dir.join("usb.blm");
     archive::create_archive(&usb, &blm, |_, _| true).unwrap();
 
-    let ports = Ports { announcement: 49000, beat: 49001, update: 49002 };
+    let ports = Ports {
+        announcement: 49000,
+        beat: 49001,
+        update: 49002,
+    };
     let link = ProDjLink::new(network(ports, US));
     link.archives.set_database_key(Some("opus-test-key".into()));
-    assert_eq!(link.archives.attach(1, &blm).unwrap().database, ArchiveDatabase::DeviceLibraryPlus);
+    assert_eq!(
+        link.archives.attach(1, &blm).unwrap().database,
+        ArchiveDatabase::DeviceLibraryPlus
+    );
 
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -293,9 +354,15 @@ fn device_library_plus_mode_looks_up_ids_in_the_database() {
             let socket = UdpSocket::bind(SocketAddrV4::new(OPUS, 0)).unwrap();
             let mut packet_number = 0;
             while r.load(Ordering::SeqCst) {
-                let _ = socket.send_to(&opus_keep_alive(), SocketAddrV4::new(US, ports.announcement));
+                let _ = socket.send_to(
+                    &opus_keep_alive(),
+                    SocketAddrV4::new(US, ports.announcement),
+                );
                 packet_number += 1;
-                let _ = socket.send_to(&opus_status(3, 4242, packet_number, false), SocketAddrV4::new(US, ports.update));
+                let _ = socket.send_to(
+                    &opus_status(3, 4242, packet_number, false),
+                    SocketAddrV4::new(US, ports.update),
+                );
                 thread::sleep(Duration::from_millis(100));
             }
         });
@@ -306,15 +373,23 @@ fn device_library_plus_mode_looks_up_ids_in_the_database() {
     assert_eq!(link.virtual_cdj.mode(), CompatibilityMode::OpusDatabase);
     assert!(link.archives.is_active());
     let number = link.virtual_cdj.device_number();
-    assert!((5..16).contains(&number), "claimed a normal device number, got {number}");
+    assert!(
+        (5..16).contains(&number),
+        "claimed a normal device number, got {number}"
+    );
 
     // Deck 3 reports the Device Library Plus id directly; the source is always USB 1.
-    assert!(wait_for(Duration::from_secs(3), || link.virtual_cdj.latest_cdj_status(3).is_some()));
+    assert!(wait_for(Duration::from_secs(3), || link
+        .virtual_cdj
+        .latest_cdj_status(3)
+        .is_some()));
     let status = link.virtual_cdj.latest_cdj_status(3).unwrap();
     assert_eq!(status.rekordbox_id, 4242);
     assert_eq!(status.track_source_player, 1);
 
-    let (player, data) = rx.recv_timeout(Duration::from_secs(10)).expect("database metadata delivered");
+    let (player, data) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("database metadata delivered");
     assert_eq!(player, 3);
     let md = data.metadata.as_ref().unwrap();
     assert_eq!(md.title, "Library Plus Track");

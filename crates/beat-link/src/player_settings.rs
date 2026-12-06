@@ -22,7 +22,13 @@ pub struct SettingSpec {
 }
 
 const TOGGLE: &[(&str, u8)] = &[("Off", 0x80), ("On", 0x81)];
-const LCD: &[(&str, u8)] = &[("1", 0x81), ("2", 0x82), ("3", 0x83), ("4", 0x84), ("5", 0x85)];
+const LCD: &[(&str, u8)] = &[
+    ("1", 0x81),
+    ("2", 0x82),
+    ("3", 0x83),
+    ("4", 0x84),
+    ("5", 0x85),
+];
 const AUTO_CUE_LEVEL: &[(&str, u8)] = &[
     ("-36 dB", 0x80),
     ("-42 dB", 0x81),
@@ -56,44 +62,214 @@ const LANGUAGE: &[(&str, u8)] = &[
 ];
 const ILLUMINATION: &[(&str, u8)] = &[("0 (Off)", 0x80), ("1 (Dark)", 0x81), ("2 (Bright)", 0x82)];
 const PLAY_MODE: &[(&str, u8)] = &[("Continue", 0x80), ("Single", 0x81)];
-const QUANTIZE: &[(&str, u8)] = &[("Beat", 0x80), ("Half Beat", 0x81), ("Quarter Beat", 0x82), ("Eighth Beat", 0x83)];
+const QUANTIZE: &[(&str, u8)] = &[
+    ("Beat", 0x80),
+    ("Half Beat", 0x81),
+    ("Quarter Beat", 0x82),
+    ("Eighth Beat", 0x83),
+];
 const AUTO_LOAD: &[(&str, u8)] = &[("Off", 0x80), ("On", 0x81), ("rekordbox", 0x82)];
 const TIME_DISPLAY: &[(&str, u8)] = &[("Elapsed", 0x80), ("Remaining", 0x81)];
 const JOG_MODE: &[(&str, u8)] = &[("CDJ", 0x80), ("Vinyl", 0x81)];
 const TEMPO_RANGE: &[(&str, u8)] = &[("±6", 0x80), ("±10", 0x81), ("±16", 0x82), ("Wide", 0x83)];
 const PHASE_METER: &[(&str, u8)] = &[("Type 1", 0x80), ("Type 2", 0x81)];
-const VINYL_SPEED: &[(&str, u8)] = &[("Touch and Release", 0x80), ("Touch", 0x81), ("Release", 0x82)];
-const JOG_DISPLAY: &[(&str, u8)] = &[("Auto", 0x80), ("Info", 0x81), ("Simple", 0x82), ("Artwork", 0x83)];
+const VINYL_SPEED: &[(&str, u8)] = &[
+    ("Touch and Release", 0x80),
+    ("Touch", 0x81),
+    ("Release", 0x82),
+];
+const JOG_DISPLAY: &[(&str, u8)] = &[
+    ("Auto", 0x80),
+    ("Info", 0x81),
+    ("Simple", 0x82),
+    ("Artwork", 0x83),
+];
 const PAD_BRIGHTNESS: &[(&str, u8)] = &[("1", 0x81), ("2", 0x82), ("3", 0x83), ("4", 0x84)];
 
 /// Every setting, in the order the original Settings Loader presents them.
 pub const SETTINGS: &[SettingSpec] = &[
-    SettingSpec { key: "on-air-display", label: "On Air Display", address: 0x2c, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "lcd-brightness", label: "LCD Brightness", address: 0x2d, choices: LCD, default: 2 },
-    SettingSpec { key: "quantize", label: "Quantize", address: 0x2e, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "auto-cue-level", label: "Auto Cue Level", address: 0x2f, choices: AUTO_CUE_LEVEL, default: 8 },
-    SettingSpec { key: "language", label: "Language", address: 0x30, choices: LANGUAGE, default: 0 },
-    SettingSpec { key: "jog-ring-illumination", label: "Jog Ring Brightness", address: 0x32, choices: ILLUMINATION, default: 2 },
-    SettingSpec { key: "jog-ring-indicator", label: "Jog Ring Indicator", address: 0x33, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "slip-flashing", label: "Slip Flashing", address: 0x34, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "disc-slot-illumination", label: "Disc Slot Illumination", address: 0x38, choices: ILLUMINATION, default: 1 },
-    SettingSpec { key: "eject-load-lock", label: "Eject/Load Lock", address: 0x39, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "sync", label: "Sync", address: 0x3a, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "auto-play-mode", label: "Play Mode / Auto Play", address: 0x3b, choices: PLAY_MODE, default: 1 },
-    SettingSpec { key: "quantize-beat-value", label: "Quantize Beat Value", address: 0x3c, choices: QUANTIZE, default: 0 },
-    SettingSpec { key: "auto-load-mode", label: "Hot Cue Auto Load", address: 0x3d, choices: AUTO_LOAD, default: 2 },
-    SettingSpec { key: "hot-cue-color", label: "Hot Cue Color", address: 0x3e, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "needle-lock", label: "Needle Lock", address: 0x41, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "time-display-mode", label: "Time Mode", address: 0x44, choices: TIME_DISPLAY, default: 1 },
-    SettingSpec { key: "jog-mode", label: "Jog Mode", address: 0x45, choices: JOG_MODE, default: 1 },
-    SettingSpec { key: "auto-cue", label: "Auto Cue", address: 0x46, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "master-tempo", label: "Master Tempo", address: 0x47, choices: TOGGLE, default: 1 },
-    SettingSpec { key: "tempo-range", label: "Tempo Range", address: 0x48, choices: TEMPO_RANGE, default: 0 },
-    SettingSpec { key: "phase-meter-type", label: "Phase Meter", address: 0x49, choices: PHASE_METER, default: 0 },
-    SettingSpec { key: "vinyl-speed-adjust", label: "Vinyl Speed Adjust", address: 0x4c, choices: VINYL_SPEED, default: 0 },
-    SettingSpec { key: "jog-wheel-display", label: "Jog Display Mode", address: 0x4d, choices: JOG_DISPLAY, default: 0 },
-    SettingSpec { key: "pad-button-brightness", label: "Pad/Button Brightness", address: 0x4e, choices: PAD_BRIGHTNESS, default: 2 },
-    SettingSpec { key: "jog-wheel-lcd-brightness", label: "Jog LCD Brightness", address: 0x4f, choices: LCD, default: 2 },
+    SettingSpec {
+        key: "on-air-display",
+        label: "On Air Display",
+        address: 0x2c,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "lcd-brightness",
+        label: "LCD Brightness",
+        address: 0x2d,
+        choices: LCD,
+        default: 2,
+    },
+    SettingSpec {
+        key: "quantize",
+        label: "Quantize",
+        address: 0x2e,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "auto-cue-level",
+        label: "Auto Cue Level",
+        address: 0x2f,
+        choices: AUTO_CUE_LEVEL,
+        default: 8,
+    },
+    SettingSpec {
+        key: "language",
+        label: "Language",
+        address: 0x30,
+        choices: LANGUAGE,
+        default: 0,
+    },
+    SettingSpec {
+        key: "jog-ring-illumination",
+        label: "Jog Ring Brightness",
+        address: 0x32,
+        choices: ILLUMINATION,
+        default: 2,
+    },
+    SettingSpec {
+        key: "jog-ring-indicator",
+        label: "Jog Ring Indicator",
+        address: 0x33,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "slip-flashing",
+        label: "Slip Flashing",
+        address: 0x34,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "disc-slot-illumination",
+        label: "Disc Slot Illumination",
+        address: 0x38,
+        choices: ILLUMINATION,
+        default: 1,
+    },
+    SettingSpec {
+        key: "eject-load-lock",
+        label: "Eject/Load Lock",
+        address: 0x39,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "sync",
+        label: "Sync",
+        address: 0x3a,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "auto-play-mode",
+        label: "Play Mode / Auto Play",
+        address: 0x3b,
+        choices: PLAY_MODE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "quantize-beat-value",
+        label: "Quantize Beat Value",
+        address: 0x3c,
+        choices: QUANTIZE,
+        default: 0,
+    },
+    SettingSpec {
+        key: "auto-load-mode",
+        label: "Hot Cue Auto Load",
+        address: 0x3d,
+        choices: AUTO_LOAD,
+        default: 2,
+    },
+    SettingSpec {
+        key: "hot-cue-color",
+        label: "Hot Cue Color",
+        address: 0x3e,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "needle-lock",
+        label: "Needle Lock",
+        address: 0x41,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "time-display-mode",
+        label: "Time Mode",
+        address: 0x44,
+        choices: TIME_DISPLAY,
+        default: 1,
+    },
+    SettingSpec {
+        key: "jog-mode",
+        label: "Jog Mode",
+        address: 0x45,
+        choices: JOG_MODE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "auto-cue",
+        label: "Auto Cue",
+        address: 0x46,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "master-tempo",
+        label: "Master Tempo",
+        address: 0x47,
+        choices: TOGGLE,
+        default: 1,
+    },
+    SettingSpec {
+        key: "tempo-range",
+        label: "Tempo Range",
+        address: 0x48,
+        choices: TEMPO_RANGE,
+        default: 0,
+    },
+    SettingSpec {
+        key: "phase-meter-type",
+        label: "Phase Meter",
+        address: 0x49,
+        choices: PHASE_METER,
+        default: 0,
+    },
+    SettingSpec {
+        key: "vinyl-speed-adjust",
+        label: "Vinyl Speed Adjust",
+        address: 0x4c,
+        choices: VINYL_SPEED,
+        default: 0,
+    },
+    SettingSpec {
+        key: "jog-wheel-display",
+        label: "Jog Display Mode",
+        address: 0x4d,
+        choices: JOG_DISPLAY,
+        default: 0,
+    },
+    SettingSpec {
+        key: "pad-button-brightness",
+        label: "Pad/Button Brightness",
+        address: 0x4e,
+        choices: PAD_BRIGHTNESS,
+        default: 2,
+    },
+    SettingSpec {
+        key: "jog-wheel-lcd-brightness",
+        label: "Jog LCD Brightness",
+        address: 0x4f,
+        choices: LCD,
+        default: 2,
+    },
 ];
 
 const LOAD_SETTINGS_PAYLOAD: [u8; 0x55] = {
@@ -124,7 +300,10 @@ pub struct PlayerSettings {
 impl Default for PlayerSettings {
     fn default() -> Self {
         PlayerSettings {
-            values: SETTINGS.iter().map(|s| (s.key.to_string(), s.choices[s.default].0.to_string())).collect(),
+            values: SETTINGS
+                .iter()
+                .map(|s| (s.key.to_string(), s.choices[s.default].0.to_string()))
+                .collect(),
         }
     }
 }

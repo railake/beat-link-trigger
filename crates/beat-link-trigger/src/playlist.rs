@@ -14,7 +14,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The CSV header the Java version writes.
-pub const HEADER: [&str; 8] = ["Title", "Artist", "Album", "Player", "Source", "Started", "Stopped", "Play Time"];
+pub const HEADER: [&str; 8] = [
+    "Title",
+    "Artist",
+    "Album",
+    "Player",
+    "Source",
+    "Started",
+    "Stopped",
+    "Play Time",
+];
 
 /// Quote a CSV field if needed.
 pub fn csv_field(s: &str) -> String {
@@ -26,14 +35,21 @@ pub fn csv_field(s: &str) -> String {
 }
 
 fn csv_row(fields: &[String]) -> String {
-    let mut line = fields.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(",");
+    let mut line = fields
+        .iter()
+        .map(|f| csv_field(f))
+        .collect::<Vec<_>>()
+        .join(",");
     line.push_str("\r\n");
     line
 }
 
 /// Describe where a track was loaded from.
 pub fn format_source(status: &CdjStatus) -> String {
-    if matches!(status.track_type, TrackType::Rekordbox | TrackType::Unanalyzed | TrackType::CdDigitalAudio) {
+    if matches!(
+        status.track_type,
+        TrackType::Rekordbox | TrackType::Unanalyzed | TrackType::CdDigitalAudio
+    ) {
         let slot = match status.track_source_slot {
             TrackSourceSlot::SdSlot => " SD",
             TrackSourceSlot::UsbSlot | TrackSourceSlot::Usb2Slot => " USB",
@@ -87,7 +103,10 @@ impl PlaylistWriter {
     pub fn open(file: &Path, append: bool, options: PlaylistOptions) -> io::Result<PlaylistWriter> {
         let mut file = file.to_path_buf();
         if file.exists() && !append {
-            let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "playlist".into());
+            let stem = file
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "playlist".into());
             let stamp = chrono::Local::now().format("%Y_%m_%dT%H_%M_%S");
             file = file.with_file_name(format!("{stem}_{stamp}.csv"));
         }
@@ -99,7 +118,11 @@ impl PlaylistWriter {
             }
             fs::write(&file, csv_row(&HEADER.map(String::from)))?;
         }
-        Ok(PlaylistWriter { file, options, playing: Mutex::new(HashMap::new()) })
+        Ok(PlaylistWriter {
+            file,
+            options,
+            playing: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn file(&self) -> &Path {
@@ -116,12 +139,30 @@ impl PlaylistWriter {
         let (title, artist, album) = match (&md, entry.status.track_type) {
             (Some(md), _) => (
                 md.title.clone(),
-                md.artist.as_ref().map(|a| a.label.clone()).unwrap_or_default(),
-                md.album.as_ref().map(|a| a.label.clone()).unwrap_or_default(),
+                md.artist
+                    .as_ref()
+                    .map(|a| a.label.clone())
+                    .unwrap_or_default(),
+                md.album
+                    .as_ref()
+                    .map(|a| a.label.clone())
+                    .unwrap_or_default(),
             ),
-            (None, TrackType::Rekordbox) => ("Unknown (no metadata found)".into(), String::new(), String::new()),
-            (None, TrackType::Streaming) => ("Unknown (non-rekordbox)".into(), String::new(), String::new()),
-            (None, _) => ("Unknown (unknown track type)".into(), String::new(), String::new()),
+            (None, TrackType::Rekordbox) => (
+                "Unknown (no metadata found)".into(),
+                String::new(),
+                String::new(),
+            ),
+            (None, TrackType::Streaming) => (
+                "Unknown (non-rekordbox)".into(),
+                String::new(),
+                String::new(),
+            ),
+            (None, _) => (
+                "Unknown (unknown track type)".into(),
+                String::new(),
+                String::new(),
+            ),
         };
         let row = csv_row(&[
             title,
@@ -133,7 +174,10 @@ impl PlaylistWriter {
             now.to_rfc2822(),
             format_play_time(played),
         ]);
-        let result = OpenOptions::new().append(true).open(&self.file).and_then(|mut f| f.write_all(row.as_bytes()));
+        let result = OpenOptions::new()
+            .append(true)
+            .open(&self.file)
+            .and_then(|mut f| f.write_all(row.as_bytes()));
         if let Err(e) = result {
             log::error!("Problem adding entry to playlist file {:?}: {e}", self.file);
         }
@@ -164,7 +208,14 @@ impl PlaylistWriter {
                     }
                 }
                 None => {
-                    playing.insert(player, Entry { status: status.clone(), data, started: chrono::Local::now() });
+                    playing.insert(
+                        player,
+                        Entry {
+                            status: status.clone(),
+                            data,
+                            started: chrono::Local::now(),
+                        },
+                    );
                 }
             }
         }
@@ -218,9 +269,25 @@ mod tests {
     fn writes_played_tracks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("set.csv");
-        let w = PlaylistWriter::open(&path, false, PlaylistOptions { min_play_seconds: 10, on_air_only: true, master_only: false }).unwrap();
+        let w = PlaylistWriter::open(
+            &path,
+            false,
+            PlaylistOptions {
+                min_play_seconds: 10,
+                on_air_only: true,
+                master_only: false,
+            },
+        )
+        .unwrap();
         let data = Arc::new(TrackData {
-            metadata: Some(TrackMetadata { title: "One, Two".into(), artist: Some(SearchableItem { id: 1, label: "Band".into() }), ..Default::default() }),
+            metadata: Some(TrackMetadata {
+                title: "One, Two".into(),
+                artist: Some(SearchableItem {
+                    id: 1,
+                    label: "Band".into(),
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         w.handle_status(&status(1, true), Some(data));
@@ -229,12 +296,24 @@ mod tests {
         w.handle_status(&status(2, false), None); // stopped too soon: not written
         let text = fs::read_to_string(w.file()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "Title,Artist,Album,Player,Source,Started,Stopped,Play Time");
+        assert_eq!(
+            lines[0],
+            "Title,Artist,Album,Player,Source,Started,Stopped,Play Time"
+        );
         assert_eq!(lines.len(), 2);
         assert!(lines[1].starts_with("\"One, Two\",Band,,2,Player 3 USB,"));
         assert!(lines[1].ends_with(",01:15"));
         // Opening again without append creates a new timestamped file.
-        let w2 = PlaylistWriter::open(&path, false, PlaylistOptions { min_play_seconds: 0, on_air_only: false, master_only: false }).unwrap();
+        let w2 = PlaylistWriter::open(
+            &path,
+            false,
+            PlaylistOptions {
+                min_play_seconds: 0,
+                on_air_only: false,
+                master_only: false,
+            },
+        )
+        .unwrap();
         assert_ne!(w2.file(), path.as_path());
     }
 }

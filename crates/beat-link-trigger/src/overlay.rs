@@ -2,7 +2,7 @@
 //! and serves `params.json`, artwork and waveform images for live updating pages.
 //! Port of `beat-link-trigger.overlay` (Selmer templates become MiniJinja).
 
-use beat_link::data::{CueList, WaveformDetail, WaveformPreview};
+use beat_link::data::{CueList, WaveformDetail, WaveformPreview, WAVE_SILENCE};
 use beat_link::packets::{CdjStatus, DeviceKind};
 use beat_link::util::{pitch_to_multiplier, pitch_to_percentage, time_to_half_frame};
 use beat_link::TrackData;
@@ -40,8 +40,18 @@ pub trait OverlaySource: Send + Sync {
 /// Format a pitch the way players display it.
 pub fn format_pitch(pitch: f64) -> String {
     let abs = pitch.abs();
-    let formatted = if abs < 20.0 { format!("{abs:5.2}") } else { format!("{abs:5.1}") };
-    let sign = if formatted == " 0.00" { " " } else if pitch < 0.0 { "-" } else { "+" };
+    let formatted = if abs < 20.0 {
+        format!("{abs:5.2}")
+    } else {
+        format!("{abs:5.1}")
+    };
+    let sign = if formatted == " 0.00" {
+        " "
+    } else if pitch < 0.0 {
+        "-"
+    } else {
+        "+"
+    };
     format!("{sign}{formatted}%")
 }
 
@@ -65,7 +75,11 @@ pub fn format_time(ms: i64) -> Value {
 
 fn track_params(data: &TrackData) -> Option<Value> {
     let md = data.metadata.as_ref()?;
-    let label = |i: &Option<beat_link::data::SearchableItem>| i.as_ref().map(|x| Value::String(x.label.clone())).unwrap_or(Value::Null);
+    let label = |i: &Option<beat_link::data::SearchableItem>| {
+        i.as_ref()
+            .map(|x| Value::String(x.label.clone()))
+            .unwrap_or(Value::Null)
+    };
     Some(json!({
         "id": data.reference.map(|r| r.rekordbox_id),
         "slot": data.reference.map(|r| r.slot().java_name()),
@@ -108,9 +122,30 @@ pub fn describe_device(d: &DeviceInfo) -> Value {
         let bpm_valid = s.has_bpm();
         let pitch = pitch_to_percentage(s.pitch);
         for (k, v) in [
-            ("beat-within-bar", if s.is_beat_within_bar_meaningful() { json!(s.beat_within_bar()) } else { Value::Null }),
-            ("track-bpm", if bpm_valid { json!(f64::from(s.bpm) / 100.0) } else { Value::Null }),
-            ("tempo", if bpm_valid { json!(s.effective_tempo()) } else { Value::Null }),
+            (
+                "beat-within-bar",
+                if s.is_beat_within_bar_meaningful() {
+                    json!(s.beat_within_bar())
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "track-bpm",
+                if bpm_valid {
+                    json!(f64::from(s.bpm) / 100.0)
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "tempo",
+                if bpm_valid {
+                    json!(s.effective_tempo())
+                } else {
+                    Value::Null
+                },
+            ),
             ("pitch", json!(pitch)),
             ("pitch-display", json!(format_pitch(pitch))),
             ("pitch-multiplier", json!(pitch_to_multiplier(s.pitch))),
@@ -142,9 +177,17 @@ pub fn describe_device(d: &DeviceInfo) -> Value {
     }
     if let Some(played) = d.position_ms {
         m.insert("time-played".into(), format_time(played));
-        let total = d.track.as_ref().and_then(|t| t.detail.as_ref().map(|w| w.total_time()).or_else(|| t.metadata.as_ref().map(|md| i64::from(md.duration) * 1000)));
+        let total = d.track.as_ref().and_then(|t| {
+            t.detail
+                .as_ref()
+                .map(|w| w.total_time())
+                .or_else(|| t.metadata.as_ref().map(|md| i64::from(md.duration) * 1000))
+        });
         if let Some(total) = total {
-            m.insert("time-remaining".into(), format_time((total - played).max(0)));
+            m.insert(
+                "time-remaining".into(),
+                format_time((total - played).max(0)),
+            );
         }
     }
     Value::Object(m)
@@ -163,7 +206,10 @@ pub fn build_params(source: &dyn OverlaySource) -> Value {
             "collections" => "collections",
             _ => "players",
         };
-        groups.entry(kind).or_default().insert(d.number.to_string(), v);
+        groups
+            .entry(kind)
+            .or_default()
+            .insert(d.number.to_string(), v);
     }
     let mut root = Map::new();
     for (k, v) in groups {
@@ -211,7 +257,11 @@ struct Canvas {
 
 impl Canvas {
     fn new(w: u32, h: u32) -> Canvas {
-        Canvas { w, h, px: vec![0; (w * h * 4) as usize] }
+        Canvas {
+            w,
+            h,
+            px: vec![0; (w * h * 4) as usize],
+        }
     }
     fn set(&mut self, x: u32, y: u32, (r, g, b): (u8, u8, u8), a: u8) {
         if x < self.w && y < self.h {
@@ -231,24 +281,41 @@ impl Canvas {
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
             let mut writer = enc.write_header().map_err(io::Error::other)?;
-            writer.write_image_data(&self.px).map_err(io::Error::other)?;
+            writer
+                .write_image_data(&self.px)
+                .map_err(io::Error::other)?;
         }
         Ok(out)
     }
 }
 
 /// Render a waveform preview (whole track) as PNG, with a playhead and cues.
-pub fn render_preview(preview: &WaveformPreview, width: u32, height: u32, position_ms: Option<i64>, duration_ms: Option<i64>, cues: Option<&CueList>) -> io::Result<Vec<u8>> {
+pub fn render_preview(
+    preview: &WaveformPreview,
+    width: u32,
+    height: u32,
+    position_ms: Option<i64>,
+    duration_ms: Option<i64>,
+    cues: Option<&CueList>,
+) -> io::Result<Vec<u8>> {
     let width = width.clamp(16, 4000);
     let height = height.clamp(8, 1000);
     let mut c = Canvas::new(width, height);
-    let segments = preview.segment_count().max(1);
-    let max = f32::from(preview.max_height().max(1));
-    let mid = height - 1;
+    // Each column grows from the bottom edge, its bars drawn outside in, as
+    // players draw a half overview.
+    let segments = preview.segment_count();
+    let floor = height - 1;
     for x in 0..width {
-        let seg = (x as usize * segments) / width as usize;
-        let h = (f32::from(preview.segment_height(seg)) / max * (height - 1) as f32) as u32;
-        c.vline(x, mid, mid.saturating_sub(h), preview.segment_color(seg));
+        let first = x as usize * segments / width as usize;
+        let last = ((x as usize + 1) * segments / width as usize).max(first + 1);
+        let bars = preview.bars(first..last);
+        if first < segments && bars.iter().all(|b| b.reach <= 0.0) {
+            c.set(x, floor, WAVE_SILENCE, 255);
+        }
+        for bar in bars.iter().filter(|b| b.reach > 0.0) {
+            let h = (bar.reach * floor as f32).round().max(1.0) as u32;
+            c.vline(x, floor, floor.saturating_sub(h), bar.color);
+        }
     }
     if let (Some(duration), Some(cues)) = (duration_ms, cues) {
         for cue in &cues.entries {
@@ -270,7 +337,13 @@ pub fn render_preview(preview: &WaveformPreview, width: u32, height: u32, positi
 }
 
 /// Render a scrolling waveform detail around the playhead as PNG.
-pub fn render_detail(detail: &WaveformDetail, width: u32, height: u32, scale: u32, position_ms: Option<i64>) -> io::Result<Vec<u8>> {
+pub fn render_detail(
+    detail: &WaveformDetail,
+    width: u32,
+    height: u32,
+    scale: u32,
+    position_ms: Option<i64>,
+) -> io::Result<Vec<u8>> {
     let width = width.clamp(16, 4000);
     let height = height.clamp(8, 1000);
     let scale = scale.clamp(1, 256) as i64;
@@ -282,8 +355,19 @@ pub fn render_detail(detail: &WaveformDetail, width: u32, height: u32, scale: u3
         if seg < 0 || seg as usize >= detail.frame_count() {
             continue;
         }
-        let h = u32::from(detail.segment_height(seg as usize)) * (height / 2) / 31;
-        c.vline(x, mid.saturating_sub(h), (mid + h).min(height - 1), detail.segment_color(seg as usize));
+        let bars = detail.bars(seg as usize..seg as usize + scale as usize);
+        if bars.iter().all(|b| b.reach <= 0.0) {
+            c.set(x, mid, WAVE_SILENCE, 255);
+        }
+        for bar in bars.iter().filter(|b| b.reach > 0.0) {
+            let h = (bar.reach * (height / 2) as f32).round() as u32;
+            c.vline(
+                x,
+                mid.saturating_sub(h),
+                (mid + h).min(height - 1),
+                bar.color,
+            );
+        }
     }
     c.vline(width / 2, 0, height - 1, (255, 255, 255));
     c.png()
@@ -302,12 +386,18 @@ pub struct OverlayServer {
 
 fn query_param(url: &str, key: &str) -> Option<String> {
     let q = url.split_once('?')?.1;
-    q.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+    q.split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
 }
 
 fn respond(req: tiny_http::Request, status: u16, content_type: &str, body: Vec<u8>) {
-    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()).expect("valid header");
-    let resp = tiny_http::Response::from_data(body).with_status_code(status).with_header(header);
+    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes())
+        .expect("valid header");
+    let resp = tiny_http::Response::from_data(body)
+        .with_status_code(status)
+        .with_header(header);
     if let Err(e) = req.respond(resp) {
         log::debug!("Overlay response failed: {e}");
     }
@@ -315,9 +405,21 @@ fn respond(req: tiny_http::Request, status: u16, content_type: &str, body: Vec<u
 
 impl OverlayServer {
     /// Start serving on `port` (0 picks a free port).
-    pub fn start(port: u16, template: Option<PathBuf>, public: Option<PathBuf>, source: Arc<dyn OverlaySource>) -> io::Result<OverlayServer> {
-        let server = Arc::new(tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| io::Error::other(e.to_string()))?);
-        let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
+    pub fn start(
+        port: u16,
+        template: Option<PathBuf>,
+        public: Option<PathBuf>,
+        source: Arc<dyn OverlaySource>,
+    ) -> io::Result<OverlayServer> {
+        let server = Arc::new(
+            tiny_http::Server::http(("0.0.0.0", port))
+                .map_err(|e| io::Error::other(e.to_string()))?,
+        );
+        let port = server
+            .server_addr()
+            .to_ip()
+            .map(|a| a.port())
+            .unwrap_or(port);
         let running = Arc::new(AtomicBool::new(true));
         let template_cache = Arc::new(Mutex::new(None::<String>));
         for i in 0..4 {
@@ -327,21 +429,35 @@ impl OverlayServer {
             let template = template.clone();
             let public = public.clone();
             let cache = template_cache.clone();
-            thread::Builder::new().name(format!("overlay-http-{i}")).spawn(move || {
-                while running.load(Ordering::SeqCst) {
-                    let req = match server.recv_timeout(std::time::Duration::from_millis(250)) {
-                        Ok(Some(r)) => r,
-                        Ok(None) => continue,
-                        Err(_) => break,
-                    };
-                    let url = req.url().to_string();
-                    let path = url.split('?').next().unwrap_or("/").to_string();
-                    handle(req, &url, &path, &*source, template.as_ref(), public.as_ref(), &cache);
-                }
-            })?;
+            thread::Builder::new()
+                .name(format!("overlay-http-{i}"))
+                .spawn(move || {
+                    while running.load(Ordering::SeqCst) {
+                        let req = match server.recv_timeout(std::time::Duration::from_millis(250)) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        };
+                        let url = req.url().to_string();
+                        let path = url.split('?').next().unwrap_or("/").to_string();
+                        handle(
+                            req,
+                            &url,
+                            &path,
+                            &*source,
+                            template.as_ref(),
+                            public.as_ref(),
+                            &cache,
+                        );
+                    }
+                })?;
         }
         log::info!("OBS overlay server listening on port {port}");
-        Ok(OverlayServer { running, port, server })
+        Ok(OverlayServer {
+            running,
+            port,
+            server,
+        })
     }
 
     pub fn stop(&self) {
@@ -367,12 +483,19 @@ fn handle(
 ) {
     let player = |prefix: &str| path.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok());
     if path == "/" || path == "/index.html" {
-        let text = template.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| DEFAULT_TEMPLATE.to_string());
+        let text = template
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| DEFAULT_TEMPLATE.to_string());
         match render(&text, &build_params(source)) {
             Ok(html) => respond(req, 200, "text/html; charset=utf-8", html.into_bytes()),
             Err(e) => {
                 log::error!("Problem rendering OBS overlay: {e:#}");
-                respond(req, 500, "text/plain; charset=utf-8", format!("Template error: {e:#}").into_bytes())
+                respond(
+                    req,
+                    500,
+                    "text/plain; charset=utf-8",
+                    format!("Template error: {e:#}").into_bytes(),
+                )
             }
         }
     } else if path == "/styles.css" {
@@ -381,7 +504,11 @@ fn handle(
         let body = serde_json::to_vec(&build_params(source)).unwrap_or_default();
         respond(req, 200, "application/json", body);
     } else if let Some(n) = player("/artwork/") {
-        let art = source.devices().into_iter().find(|d| d.number == n).and_then(|d| d.track.and_then(|t| t.artwork.clone()));
+        let art = source
+            .devices()
+            .into_iter()
+            .find(|d| d.number == n)
+            .and_then(|d| d.track.and_then(|t| t.artwork.clone()));
         match art {
             Some(bytes) => respond(req, 200, "image/jpeg", bytes),
             None => {
@@ -391,24 +518,69 @@ fn handle(
         }
     } else if let Some(n) = player("/wave-preview/") {
         let device = source.devices().into_iter().find(|d| d.number == n);
-        let width = query_param(url, "width").and_then(|v| v.parse().ok()).unwrap_or(408);
-        let height = query_param(url, "height").and_then(|v| v.parse().ok()).unwrap_or(56);
+        let width = query_param(url, "width")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(408);
+        let height = query_param(url, "height")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(56);
         let image = device.as_ref().and_then(|d| {
             let t = d.track.as_ref()?;
-            let duration = t.detail.as_ref().map(|w| w.total_time()).or_else(|| t.metadata.as_ref().map(|m| i64::from(m.duration) * 1000));
-            render_preview(t.preview.as_ref()?, width, height, d.position_ms, duration, t.cue_list.as_ref()).ok()
+            let duration = t
+                .detail
+                .as_ref()
+                .map(|w| w.total_time())
+                .or_else(|| t.metadata.as_ref().map(|m| i64::from(m.duration) * 1000));
+            render_preview(
+                t.preview.as_ref()?,
+                width,
+                height,
+                d.position_ms,
+                duration,
+                t.cue_list.as_ref(),
+            )
+            .ok()
         });
-        respond(req, 200, "image/png", image.unwrap_or_else(|| Canvas::new(1, 1).png().unwrap_or_default()));
+        respond(
+            req,
+            200,
+            "image/png",
+            image.unwrap_or_else(|| Canvas::new(1, 1).png().unwrap_or_default()),
+        );
     } else if let Some(n) = player("/wave-detail/") {
         let device = source.devices().into_iter().find(|d| d.number == n);
-        let width = query_param(url, "width").and_then(|v| v.parse().ok()).unwrap_or(500);
-        let height = query_param(url, "height").and_then(|v| v.parse().ok()).unwrap_or(92);
-        let scale = query_param(url, "scale").and_then(|v| v.parse().ok()).unwrap_or(4);
-        let image = device.as_ref().and_then(|d| render_detail(d.track.as_ref()?.detail.as_ref()?, width, height, scale, d.position_ms).ok());
-        respond(req, 200, "image/png", image.unwrap_or_else(|| Canvas::new(1, 1).png().unwrap_or_default()));
+        let width = query_param(url, "width")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500);
+        let height = query_param(url, "height")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(92);
+        let scale = query_param(url, "scale")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let image = device.as_ref().and_then(|d| {
+            render_detail(
+                d.track.as_ref()?.detail.as_ref()?,
+                width,
+                height,
+                scale,
+                d.position_ms,
+            )
+            .ok()
+        });
+        respond(
+            req,
+            200,
+            "image/png",
+            image.unwrap_or_else(|| Canvas::new(1, 1).png().unwrap_or_default()),
+        );
     } else if let (Some(rest), Some(root)) = (path.strip_prefix("/public/"), public) {
         let candidate = root.join(rest);
-        let safe = candidate.canonicalize().ok().filter(|c| root.canonicalize().map(|r| c.starts_with(r)).unwrap_or(false));
+        let safe = candidate.canonicalize().ok().filter(|c| {
+            root.canonicalize()
+                .map(|r| c.starts_with(r))
+                .unwrap_or(false)
+        });
         match safe.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
             Some((p, bytes)) => {
                 let ct = match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
@@ -441,13 +613,35 @@ mod tests {
     struct Fake;
     impl OverlaySource for Fake {
         fn devices(&self) -> Vec<DeviceInfo> {
-            let status = CdjStatusBuilder { device_number: 1, playing: true, bpm: 12800, track_type: TrackType::Rekordbox, rekordbox_id: 3, beat_number: Some(5), beat_within_bar: 1, ..Default::default() }.build();
+            let status = CdjStatusBuilder {
+                device_number: 1,
+                playing: true,
+                bpm: 12800,
+                track_type: TrackType::Rekordbox,
+                rekordbox_id: 3,
+                beat_number: Some(5),
+                beat_within_bar: 1,
+                ..Default::default()
+            }
+            .build();
             let track = TrackData {
-                metadata: Some(TrackMetadata { title: "Test Title".into(), duration: 200, tempo: 12800, ..Default::default() }),
+                metadata: Some(TrackMetadata {
+                    title: "Test Title".into(),
+                    duration: 200,
+                    tempo: 12800,
+                    ..Default::default()
+                }),
                 preview: Some(WaveformPreview::blue(vec![10, 1, 20, 6, 31, 3, 5, 0])),
                 ..Default::default()
             };
-            vec![DeviceInfo { number: 1, name: "CDJ-3000".into(), address: "10.0.0.2".into(), status: Some(Arc::new(status)), track: Some(Arc::new(track)), position_ms: Some(61_500) }]
+            vec![DeviceInfo {
+                number: 1,
+                name: "CDJ-3000".into(),
+                address: "10.0.0.2".into(),
+                status: Some(Arc::new(status)),
+                track: Some(Arc::new(track)),
+                position_ms: Some(61_500),
+            }]
         }
         fn master(&self) -> Option<u8> {
             Some(1)
@@ -483,7 +677,10 @@ mod tests {
             let mut buf = Vec::new();
             s.read_to_end(&mut buf).unwrap();
             let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            (String::from_utf8_lossy(&buf[..split]).into_owned(), buf[split + 4..].to_vec())
+            (
+                String::from_utf8_lossy(&buf[..split]).into_owned(),
+                buf[split + 4..].to_vec(),
+            )
         };
         let (head, body) = get("/params.json");
         assert!(head.contains("200"));

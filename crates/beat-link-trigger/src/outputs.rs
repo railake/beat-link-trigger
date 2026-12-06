@@ -16,6 +16,10 @@ pub enum PlayerCommand {
     LinkTempo(f64),
     /// Attach a metadata archive to an Opus Quad USB slot (or remove it with `None`).
     MetadataArchive(u8, Option<std::path::PathBuf>),
+    /// Start (`true`) or stop (`false`) recording the set.
+    Recording(bool),
+    /// Ask a player (real or simulated) to do something, as the Remote page does.
+    Deck(u8, crate::rules::DeckCommand),
 }
 
 type CommandHandler = Box<dyn Fn(PlayerCommand) -> Result<(), String> + Send + Sync>;
@@ -31,7 +35,12 @@ pub struct Outputs {
 
 impl Outputs {
     pub fn new() -> Self {
-        Outputs { midi: MidiOutputs::new(), osc: OscSender::new(), command_handler: RwLock::new(None), time_query: RwLock::new(None) }
+        Outputs {
+            midi: MidiOutputs::new(),
+            osc: OscSender::new(),
+            command_handler: RwLock::new(None),
+            time_query: RwLock::new(None),
+        }
     }
 
     /// An instance whose MIDI output only records messages (for tests).
@@ -84,6 +93,10 @@ pub mod midi_bytes {
     pub const STOP: u8 = 0xfc;
 }
 
+/// The name of our own virtual MIDI source. Lighting and visuals apps see it as an
+/// input and can MIDI-Learn from it without the IAC Driver or loopMIDI.
+pub const VIRTUAL_OUTPUT_NAME: &str = "Beat Link Trigger";
+
 /// Manages MIDI output connections, opened on first use and reused afterwards
 /// (like BLT's `opened-outputs`). Every message sent is also kept in a short history
 /// for the MIDI monitor and tests.
@@ -92,6 +105,10 @@ pub struct MidiOutputs {
     connections: Mutex<HashMap<String, midir::MidiOutputConnection>>,
     #[cfg(not(feature = "midi"))]
     connections: Mutex<HashMap<String, ()>>,
+    /// Our own virtual MIDI source, when the platform supports one (macOS / Linux).
+    /// Kept separate from `connections` so rescans never drop it.
+    #[cfg(all(feature = "midi", unix))]
+    virtual_out: Mutex<Option<midir::MidiOutputConnection>>,
     history: Mutex<VecDeque<(String, Vec<u8>)>>,
     record_only: std::sync::atomic::AtomicBool,
 }
@@ -100,34 +117,90 @@ const HISTORY_LIMIT: usize = 512;
 
 impl MidiOutputs {
     pub fn new() -> Self {
-        MidiOutputs {
+        let m = MidiOutputs {
             connections: Mutex::new(HashMap::new()),
+            #[cfg(all(feature = "midi", unix))]
+            virtual_out: Mutex::new(None),
             history: Mutex::new(VecDeque::new()),
             record_only: std::sync::atomic::AtomicBool::new(false),
-        }
+        };
+        let _ = m.ensure_virtual();
+        m
     }
 
     /// When set, messages are recorded but not sent to real devices.
     pub fn set_record_only(&self, record_only: bool) {
-        self.record_only.store(record_only, std::sync::atomic::Ordering::SeqCst);
+        self.record_only
+            .store(record_only, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Names of the MIDI outputs available on this system.
-    pub fn list_outputs(&self) -> Vec<String> {
-        #[cfg(feature = "midi")]
+    /// Create our virtual MIDI source if the platform allows it. Other apps then see
+    /// [`VIRTUAL_OUTPUT_NAME`] as a MIDI input. Returns the name when it is ready.
+    pub fn ensure_virtual(&self) -> Option<String> {
+        #[cfg(all(feature = "midi", unix))]
         {
+            use midir::ext::VirtualOutput;
+            let mut slot = self.virtual_out.lock();
+            if slot.is_some() {
+                return Some(VIRTUAL_OUTPUT_NAME.to_string());
+            }
             match midir::MidiOutput::new("Beat Link Trigger") {
-                Ok(out) => out.ports().iter().filter_map(|p| out.port_name(p).ok()).collect(),
+                Ok(out) => match out.create_virtual(VIRTUAL_OUTPUT_NAME) {
+                    Ok(conn) => {
+                        *slot = Some(conn);
+                        log::info!("MIDI: offering virtual source “{VIRTUAL_OUTPUT_NAME}” for lighting and visuals apps");
+                        Some(VIRTUAL_OUTPUT_NAME.to_string())
+                    }
+                    Err(e) => {
+                        log::debug!("MIDI: could not create virtual source: {e}");
+                        None
+                    }
+                },
                 Err(e) => {
                     log::debug!("MIDI unavailable: {e}");
-                    Vec::new()
+                    None
                 }
             }
         }
-        #[cfg(not(feature = "midi"))]
+        #[cfg(not(all(feature = "midi", unix)))]
         {
-            Vec::new()
+            None
         }
+    }
+
+    /// Whether our virtual MIDI source is live.
+    pub fn has_virtual(&self) -> bool {
+        #[cfg(all(feature = "midi", unix))]
+        {
+            self.virtual_out.lock().is_some() || self.ensure_virtual().is_some()
+        }
+        #[cfg(not(all(feature = "midi", unix)))]
+        {
+            false
+        }
+    }
+
+    /// Names of the MIDI outputs available on this system, with our virtual source
+    /// first when it is running.
+    pub fn list_outputs(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.has_virtual() {
+            names.push(VIRTUAL_OUTPUT_NAME.to_string());
+        }
+        #[cfg(feature = "midi")]
+        {
+            match midir::MidiOutput::new("Beat Link Trigger") {
+                Ok(out) => {
+                    for name in out.ports().iter().filter_map(|p| out.port_name(p).ok()) {
+                        if !names.iter().any(|n| n == &name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                Err(e) => log::debug!("MIDI unavailable: {e}"),
+            }
+        }
+        names
     }
 
     /// Recently sent messages (output name, bytes), oldest first.
@@ -139,7 +212,8 @@ impl MidiOutputs {
         self.history.lock().clear();
     }
 
-    /// Forget open connections (e.g. after the MIDI environment changed).
+    /// Forget open connections to external ports (e.g. after the MIDI environment
+    /// changed). The virtual source stays up.
     pub fn close_all(&self) {
         self.connections.lock().clear();
     }
@@ -147,6 +221,7 @@ impl MidiOutputs {
     /// Whether an output is currently usable.
     pub fn is_available(&self, name: &str) -> bool {
         self.record_only.load(std::sync::atomic::Ordering::SeqCst)
+            || name == VIRTUAL_OUTPUT_NAME && self.has_virtual()
             || self.connections.lock().contains_key(name)
             || self.list_outputs().iter().any(|n| n == name)
     }
@@ -165,6 +240,24 @@ impl MidiOutputs {
         }
         #[cfg(feature = "midi")]
         {
+            if name == VIRTUAL_OUTPUT_NAME {
+                #[cfg(unix)]
+                {
+                    let _ = self.ensure_virtual();
+                    let mut slot = self.virtual_out.lock();
+                    let conn = slot
+                        .as_mut()
+                        .ok_or_else(|| format!("Virtual MIDI source {name:?} is not available"))?;
+                    return conn.send(bytes).map_err(|e| {
+                        *slot = None;
+                        format!("Problem sending to MIDI output {name:?}: {e}")
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(format!("Virtual MIDI is not available on this system; choose another connection for {name:?}"));
+                }
+            }
             let mut conns = self.connections.lock();
             if !conns.contains_key(name) {
                 let out = midir::MidiOutput::new("Beat Link Trigger").map_err(|e| e.to_string())?;
@@ -173,7 +266,9 @@ impl MidiOutputs {
                     .into_iter()
                     .find(|p| out.port_name(p).map(|n| n == name).unwrap_or(false))
                     .ok_or_else(|| format!("MIDI output {name:?} not found"))?;
-                let conn = out.connect(&port, "beat-link-trigger").map_err(|e| e.to_string())?;
+                let conn = out
+                    .connect(&port, "beat-link-trigger")
+                    .map_err(|e| e.to_string())?;
                 conns.insert(name.to_string(), conn);
             }
             let conn = conns.get_mut(name).expect("just inserted");
@@ -186,7 +281,9 @@ impl MidiOutputs {
         #[cfg(not(feature = "midi"))]
         {
             let _ = bytes;
-            Err(format!("MIDI support not compiled in; cannot send to {name:?}"))
+            Err(format!(
+                "MIDI support not compiled in; cannot send to {name:?}"
+            ))
         }
     }
 
@@ -199,13 +296,40 @@ impl MidiOutputs {
 
     /// Note on; `channel` is 1-16 as users see it.
     pub fn note_on(&self, name: &str, note: u8, velocity: u8, channel: u8) -> Result<(), String> {
-        self.send_raw(name, &[Self::channel_byte(midi_bytes::NOTE_ON, channel)?, note & 0x7f, velocity & 0x7f])
+        self.send_raw(
+            name,
+            &[
+                Self::channel_byte(midi_bytes::NOTE_ON, channel)?,
+                note & 0x7f,
+                velocity & 0x7f,
+            ],
+        )
     }
     pub fn note_off(&self, name: &str, note: u8, channel: u8) -> Result<(), String> {
-        self.send_raw(name, &[Self::channel_byte(midi_bytes::NOTE_OFF, channel)?, note & 0x7f, 0])
+        self.send_raw(
+            name,
+            &[
+                Self::channel_byte(midi_bytes::NOTE_OFF, channel)?,
+                note & 0x7f,
+                0,
+            ],
+        )
     }
-    pub fn control(&self, name: &str, controller: u8, value: u8, channel: u8) -> Result<(), String> {
-        self.send_raw(name, &[Self::channel_byte(midi_bytes::CONTROL, channel)?, controller & 0x7f, value & 0x7f])
+    pub fn control(
+        &self,
+        name: &str,
+        controller: u8,
+        value: u8,
+        channel: u8,
+    ) -> Result<(), String> {
+        self.send_raw(
+            name,
+            &[
+                Self::channel_byte(midi_bytes::CONTROL, channel)?,
+                controller & 0x7f,
+                value & 0x7f,
+            ],
+        )
     }
     pub fn clock(&self, name: &str) -> Result<(), String> {
         self.send_raw(name, &[midi_bytes::CLOCK])
@@ -235,7 +359,10 @@ pub struct OscSender {
 
 impl OscSender {
     pub fn new() -> Self {
-        OscSender { socket: Mutex::new(None), history: Mutex::new(VecDeque::new()) }
+        OscSender {
+            socket: Mutex::new(None),
+            history: Mutex::new(VecDeque::new()),
+        }
     }
 
     fn to_osc(v: &Dynamic) -> rosc::OscType {
@@ -253,25 +380,40 @@ impl OscSender {
         }
         if v.is_array() {
             let items = v.clone().cast::<rhai::Array>();
-            return rosc::OscType::Array(rosc::OscArray { content: items.iter().map(Self::to_osc).collect() });
+            return rosc::OscType::Array(rosc::OscArray {
+                content: items.iter().map(Self::to_osc).collect(),
+            });
         }
         rosc::OscType::String(v.to_string())
     }
 
     /// Encode an OSC message.
     pub fn encode(address: &str, args: &[Dynamic]) -> Result<Vec<u8>, String> {
-        let msg = rosc::OscMessage { addr: address.to_string(), args: args.iter().map(Self::to_osc).collect() };
+        let msg = rosc::OscMessage {
+            addr: address.to_string(),
+            args: args.iter().map(Self::to_osc).collect(),
+        };
         rosc::encoder::encode(&rosc::OscPacket::Message(msg)).map_err(|e| e.to_string())
     }
 
     /// Send an OSC message to `host:port`.
-    pub fn send(&self, host: &str, port: u16, address: &str, args: &[Dynamic]) -> Result<(), String> {
+    pub fn send(
+        &self,
+        host: &str,
+        port: u16,
+        address: &str,
+        args: &[Dynamic],
+    ) -> Result<(), String> {
         let bytes = Self::encode(address, args)?;
         let mut guard = self.socket.lock();
         if guard.is_none() {
             *guard = Some(UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?);
         }
-        guard.as_ref().unwrap().send_to(&bytes, (host, port)).map_err(|e| e.to_string())?;
+        guard
+            .as_ref()
+            .unwrap()
+            .send_to(&bytes, (host, port))
+            .map_err(|e| e.to_string())?;
         let mut h = self.history.lock();
         if h.len() >= HISTORY_LIMIT {
             h.pop_front();
@@ -312,10 +454,22 @@ mod tests {
     #[test]
     fn osc_encodes_and_sends() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
         let port = receiver.local_addr().unwrap().port();
         let s = OscSender::new();
-        s.send("127.0.0.1", port, "/beat", &[Dynamic::from(3_i64), Dynamic::from(128.5_f64), Dynamic::from("hi")]).unwrap();
+        s.send(
+            "127.0.0.1",
+            port,
+            "/beat",
+            &[
+                Dynamic::from(3_i64),
+                Dynamic::from(128.5_f64),
+                Dynamic::from("hi"),
+            ],
+        )
+        .unwrap();
         let mut buf = [0u8; 256];
         let (n, _) = receiver.recv_from(&mut buf).unwrap();
         let (_, packet) = rosc::decoder::decode_udp(&buf[..n]).unwrap();

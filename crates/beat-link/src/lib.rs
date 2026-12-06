@@ -16,24 +16,32 @@ pub mod clock;
 pub mod data;
 pub mod dbserver;
 pub mod device_finder;
+pub mod link_export;
 pub mod listeners;
+pub mod media_settings;
+pub mod menu_loader;
 pub mod metadata_finder;
 pub mod metronome;
 pub mod network;
+pub mod nfs;
 pub mod packets;
 pub mod pdb;
+pub mod player_number;
 pub mod player_settings;
 pub mod time_finder;
 pub mod util;
 pub mod virtual_cdj;
 
+pub use archive::{ArchiveInfo, MetadataArchives};
 pub use beat_finder::BeatFinder;
 pub use device_finder::DeviceFinder;
+pub use link_export::{LinkExport, LinkExportError, LinkExportState};
 pub use metadata_finder::{MetadataFinder, TrackData, TrackUpdate};
 pub use network::NetworkConfig;
-pub use packets::{Beat, CdjStatus, DeviceAnnouncement, DeviceUpdate, MixerStatus, PrecisePosition};
+pub use packets::{
+    Beat, CdjStatus, DeviceAnnouncement, DeviceUpdate, MixerStatus, PrecisePosition,
+};
 pub use time_finder::TimeFinder;
-pub use archive::{ArchiveInfo, MetadataArchives};
 pub use virtual_cdj::{CompatibilityMode, VirtualCdj, VirtualCdjError, VirtualCdjSettings};
 
 use std::sync::Arc;
@@ -61,18 +69,29 @@ impl ProDjLink {
         // The XDJ-AZ reports which channels are on the air in beat packets, so make sure
         // we are listening for them once one shows up.
         let bf = Arc::downgrade(&beat_finder);
-        device_finder.device_found.add(move |a: &DeviceAnnouncement| {
-            if a.is_xdj_az() {
-                if let Some(bf) = bf.upgrade() {
-                    if !bf.is_running() {
-                        if let Err(e) = bf.start() {
-                            log::error!("Unable to start BeatFinder in presence of XDJ-AZ: {e}");
+        device_finder
+            .device_found
+            .add(move |a: &DeviceAnnouncement| {
+                if a.is_xdj_az() {
+                    if let Some(bf) = bf.upgrade() {
+                        if !bf.is_running() {
+                            if let Err(e) = bf.start() {
+                                log::error!(
+                                    "Unable to start BeatFinder in presence of XDJ-AZ: {e}"
+                                );
+                            }
                         }
                     }
                 }
-            }
-        });
-        Arc::new(ProDjLink { device_finder, beat_finder, virtual_cdj, metadata_finder, time_finder, archives })
+            });
+        Arc::new(ProDjLink {
+            device_finder,
+            beat_finder,
+            virtual_cdj,
+            metadata_finder,
+            time_finder,
+            archives,
+        })
     }
 
     /// Go online: start finding devices, join as a virtual CDJ, and start the

@@ -117,45 +117,53 @@ impl DeviceFinder {
             log::warn!("Unable to learn which interface announcements arrive on: {e}");
         }
         *guard = Some(socket.clone());
-        self.start_time.store(current_time_millis(), Ordering::SeqCst);
+        self.start_time
+            .store(current_time_millis(), Ordering::SeqCst);
         self.running.store(true, Ordering::SeqCst);
         drop(guard);
         let me = Arc::downgrade(self);
-        thread::Builder::new().name("beat-link DeviceFinder receiver".into()).spawn(move || {
-            let mut buffer = [0u8; network::MAX_PACKET_SIZE];
-            loop {
-                let Some(finder) = me.upgrade() else { break };
-                if !finder.is_running() {
-                    break;
-                }
-                match network::recv_from_with_interface(&socket, &mut buffer) {
-                    Ok((len, from, arrival)) => {
-                        if let Some(address) = network::ipv4_of(&from) {
-                            if !finder.raw_packet.is_empty() {
-                                finder.raw_packet.deliver(&network::RawPacket {
-                                    port: util::ANNOUNCEMENT_PORT,
-                                    address,
-                                    interface: arrival,
-                                    bytes: buffer[..len].to_vec(),
-                                });
-                            }
-                            if !finder.is_address_ignored(address) && finder.accept_arrival(address, arrival) {
-                                finder.handle_packet(&buffer[..len], address);
-                            }
-                        }
-                    }
-                    Err(e) if network::is_timeout(&e) => {}
-                    Err(e) => {
-                        if finder.is_running() {
-                            log::warn!("Problem reading from DeviceAnnouncement socket, stopping: {e}");
-                            finder.stop();
-                        }
+        thread::Builder::new()
+            .name("beat-link DeviceFinder receiver".into())
+            .spawn(move || {
+                network::prioritize_receiver_thread();
+                let mut buffer = [0u8; network::MAX_PACKET_SIZE];
+                loop {
+                    let Some(finder) = me.upgrade() else { break };
+                    if !finder.is_running() {
                         break;
                     }
+                    match network::recv_from_with_interface(&socket, &mut buffer) {
+                        Ok((len, from, arrival)) => {
+                            if let Some(address) = network::ipv4_of(&from) {
+                                if !finder.raw_packet.is_empty() {
+                                    finder.raw_packet.deliver(&network::RawPacket {
+                                        port: util::ANNOUNCEMENT_PORT,
+                                        address,
+                                        interface: arrival,
+                                        bytes: buffer[..len].to_vec(),
+                                    });
+                                }
+                                if !finder.is_address_ignored(address)
+                                    && finder.accept_arrival(address, arrival)
+                                {
+                                    finder.handle_packet(&buffer[..len], address);
+                                }
+                            }
+                        }
+                        Err(e) if network::is_timeout(&e) => {}
+                        Err(e) => {
+                            if finder.is_running() {
+                                log::warn!(
+                                    "Problem reading from DeviceAnnouncement socket, stopping: {e}"
+                                );
+                                finder.stop();
+                            }
+                            break;
+                        }
+                    }
+                    finder.expire_devices();
                 }
-                finder.expire_devices();
-            }
-        })?;
+            })?;
         self.lifecycle.deliver(&true);
         Ok(())
     }
@@ -204,7 +212,11 @@ impl DeviceFinder {
             Some(kind) => {
                 let name = util::read_name(data, 0x0c, 20);
                 if !self.is_device_name_ignored(&name) {
-                    self.special_announcement.deliver(&SpecialAnnouncement { kind, data: data.to_vec(), address });
+                    self.special_announcement.deliver(&SpecialAnnouncement {
+                        kind,
+                        data: data.to_vec(),
+                        address,
+                    });
                 }
             }
             None => {}
@@ -215,8 +227,17 @@ impl DeviceFinder {
     /// by simulated devices).
     pub fn process_announcement(&self, announcement: DeviceAnnouncement) {
         let key = DeviceReference::for_announcement(&announcement);
-        let _ = self.first_device_time.compare_exchange(0, current_time_millis(), Ordering::SeqCst, Ordering::SeqCst);
-        let is_new = self.devices.write().insert(key, announcement.clone()).is_none();
+        let _ = self.first_device_time.compare_exchange(
+            0,
+            current_time_millis(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        let is_new = self
+            .devices
+            .write()
+            .insert(key, announcement.clone())
+            .is_none();
         if is_new {
             if self.is_device_metadata_limited(&announcement) {
                 self.limit3_seen.store(true, Ordering::SeqCst);
@@ -235,7 +256,10 @@ impl DeviceFinder {
                 .filter(|(_, a)| now.saturating_sub(a.timestamp) > MAXIMUM_AGE_MS)
                 .map(|(k, _)| *k)
                 .collect();
-            stale.into_iter().filter_map(|k| devices.remove(&k)).collect()
+            stale
+                .into_iter()
+                .filter_map(|k| devices.remove(&k))
+                .collect()
         };
         if self.devices.read().is_empty() {
             self.first_device_time.store(0, Ordering::SeqCst);
@@ -245,7 +269,12 @@ impl DeviceFinder {
             !seen.is_empty()
         });
         for a in expired {
-            if self.is_device_metadata_limited(&a) && !self.current_devices().iter().any(|d| self.is_device_metadata_limited(d)) {
+            if self.is_device_metadata_limited(&a)
+                && !self
+                    .current_devices()
+                    .iter()
+                    .any(|d| self.is_device_metadata_limited(d))
+            {
                 self.limit3_seen.store(false, Ordering::SeqCst);
             }
             log::info!("Lost device: {a:?}");
@@ -262,7 +291,11 @@ impl DeviceFinder {
 
     /// The most recent announcement from a device number, if it is present.
     pub fn latest_announcement_from(&self, number: u8) -> Option<DeviceAnnouncement> {
-        self.devices.read().values().find(|a| a.number == number).cloned()
+        self.devices
+            .read()
+            .values()
+            .find(|a| a.number == number)
+            .cloned()
     }
 
     /// Note that a packet from `address` arrived on interface `arrival` (when known), and
@@ -278,7 +311,10 @@ impl DeviceFinder {
         {
             let arrivals = self.arrivals.read();
             if let Some(seen) = arrivals.get(&address) {
-                if seen.get(&index).is_some_and(|at| now.saturating_sub(*at) < 1000) {
+                if seen
+                    .get(&index)
+                    .is_some_and(|at| now.saturating_sub(*at) < 1000)
+                {
                     // Recently recorded: skip the write lock on this hot path.
                     return preferred == 0 || index == preferred || !seen.contains_key(&preferred);
                 }
@@ -303,7 +339,12 @@ impl DeviceFinder {
 
     /// The interfaces packets from a device address have arrived on.
     pub fn interfaces_hearing(&self, address: Ipv4Addr) -> Vec<u32> {
-        let mut result: Vec<u32> = self.arrivals.read().get(&address).map(|s| s.keys().copied().collect()).unwrap_or_default();
+        let mut result: Vec<u32> = self
+            .arrivals
+            .read()
+            .get(&address)
+            .map(|s| s.keys().copied().collect())
+            .unwrap_or_default();
         result.sort_unstable();
         result
     }
@@ -311,7 +352,8 @@ impl DeviceFinder {
     /// Tell the finders which interface the virtual CDJ is using (or `None` to accept
     /// packets from every interface again).
     pub fn set_preferred_interface(&self, index: Option<u32>) {
-        self.preferred_interface.store(index.unwrap_or(0), Ordering::SeqCst);
+        self.preferred_interface
+            .store(index.unwrap_or(0), Ordering::SeqCst);
     }
 
     /// The interface the virtual CDJ is using, if it has told us.
