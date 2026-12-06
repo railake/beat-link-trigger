@@ -17,14 +17,17 @@
 
 use crate::archive::MetadataArchives;
 use crate::beat_finder::{BeatFinder, MasterHandoff, SyncCommand};
+use crate::data::WaveformStyle;
 use crate::device_finder::{DeviceFinder, SpecialAnnouncement};
 use crate::listeners::ListenerSet;
+use crate::media_settings::{self, MediaSettings};
 use crate::metronome::{self, Metronome, Snapshot};
 use crate::network::{self, InterfaceAddress};
 use crate::packets::{
-    Beat, CdjStatus, DeviceAnnouncement, DeviceReference, DeviceUpdate, MixerStatus, TrackSourceSlot, TrackType,
-    BEAT_PAYLOAD,
+    Beat, CdjStatus, DeviceAnnouncement, DeviceReference, DeviceUpdate, MixerStatus,
+    TrackSourceSlot, TrackType, BEAT_PAYLOAD,
 };
+use crate::player_number::{self, FreeNumberWatch, YieldedNumbers};
 use crate::player_settings::PlayerSettings;
 use crate::util::{self, PacketType};
 use parking_lot::{Mutex, RwLock};
@@ -43,16 +46,18 @@ const MAC_ADDRESS_OFFSET: usize = 0x26;
 const IP_ADDRESS_OFFSET: usize = 0x2c;
 
 const KEEP_ALIVE_TEMPLATE: [u8; 0x36] = [
-    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c, 0x06, 0x00, 0x62, 0x65, 0x61, 0x74, 0x2d, 0x6c, 0x69,
-    0x6e, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x36, 0x00, 0x01,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x64,
+    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c, 0x06, 0x00, 0x62, 0x65, 0x61, 0x74,
+    0x2d, 0x6c, 0x69, 0x6e, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x02, 0x00, 0x36, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x01, 0x64,
 ];
 
 /// The keep-alive packet we send when posing as rekordbox for the Opus Quad.
 const REKORDBOX_KEEP_ALIVE_TEMPLATE: [u8; 0x36] = [
-    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c, 0x06, 0x00, 0x72, 0x65, 0x6b, 0x6f, 0x72, 0x64, 0x62,
-    0x6f, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x36, 0x17, 0x01,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x04, 0x08,
+    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c, 0x06, 0x00, 0x72, 0x65, 0x6b, 0x6f,
+    0x72, 0x64, 0x62, 0x6f, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x03, 0x00, 0x36, 0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x01, 0x00, 0x00, 0x04, 0x08,
 ];
 
 /// The device number rekordbox normally uses, which we keep if it is free.
@@ -60,6 +65,11 @@ const REKORDBOX_DEVICE_NUMBER: u8 = 0x17;
 
 /// Length of the packet asking the Opus Quad to send us lighting status.
 const LIGHTING_REQUEST_LENGTH: usize = 296;
+
+/// Milliseconds left in the self-assignment watch window that started at `started`.
+fn remaining_watch_ms(now: u64, started: u64, watch: u64) -> u64 {
+    watch.saturating_sub(now.saturating_sub(started))
+}
 
 /// Build the "rekordbox lighting hello" packet that asks the Opus Quad to send status.
 fn lighting_request_packet() -> [u8; LIGHTING_REQUEST_LENGTH] {
@@ -82,7 +92,9 @@ fn pssi_request_packet() -> [u8; 0x2c] {
     p[0x0a] = 0x55;
     p[0x0b..0x14].copy_from_slice(b"rekordbox");
     p[0x1f] = 0x01;
-    p[0x20..0x2c].copy_from_slice(&[0x00, 0x17, 0x00, 0x08, 0x36, 0x00, 0x00, 0x00, 0x0a, 0x02, 0x03, 0x01]);
+    p[0x20..0x2c].copy_from_slice(&[
+        0x00, 0x17, 0x00, 0x08, 0x36, 0x00, 0x00, 0x00, 0x0a, 0x02, 0x03, 0x01,
+    ]);
     p
 }
 
@@ -134,6 +146,43 @@ struct OpusState {
     trackers: HashMap<u8, Vec<u8>>,
 }
 
+/// The sync counter to use when taking over as tempo master. The largest counter
+/// comes from untrusted packets, so wrap rather than overflow.
+fn next_sync_counter(largest: u32) -> u32 {
+    largest.wrapping_add(1)
+}
+
+/// Add one PSSI fragment (`number` of `last`, zero-based) to a deck's tracker,
+/// returning the reassembled data, minus trailing padding, once it is complete.
+/// Fragment 0 starts afresh, dropping leftovers from a transfer that lost its end;
+/// later fragments with no start are ignored, and runaway transfers are dropped.
+fn add_pssi_fragment(
+    tracker: &mut Vec<u8>,
+    number: u8,
+    last: u8,
+    fragment: &[u8],
+) -> Option<Vec<u8>> {
+    const MAX_PSSI_BYTES: usize = 64 * 1024;
+    if number == 0 {
+        tracker.clear();
+    } else if tracker.is_empty() {
+        return None;
+    }
+    if tracker.len() + fragment.len() > MAX_PSSI_BYTES {
+        tracker.clear();
+        return None;
+    }
+    tracker.extend_from_slice(fragment);
+    if number != last {
+        return None;
+    }
+    let mut pssi = std::mem::take(tracker);
+    while pssi.last() == Some(&0) {
+        pssi.pop();
+    }
+    Some(pssi)
+}
+
 fn announcement_packet(kind: PacketType, name: &str, body: &[u8]) -> Vec<u8> {
     // Packets on the announcement port carry an extra byte before the device name.
     let mut p = Vec::with_capacity(0x20 + body.len());
@@ -152,36 +201,59 @@ fn announcement_packet(kind: PacketType, name: &str, body: &[u8]) -> Vec<u8> {
 /// The status payload template (bytes after the device name) for a CDJ status packet.
 const STATUS_PAYLOAD: [u8; 0xfd] = [
     0x01, //
-    0x04, 0x00, 0x00, 0xf8, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, //
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x04, //
-    0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x34, 0x33, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x10, 0x00, 0x00, //
-    0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x01, 0x00, 0x00, //
-    0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+    0x04, 0x00, 0x00, 0xf8, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x01, //
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00,
+    0x04, //
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x34,
+    0x33, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x10, 0x00,
+    0x00, //
+    0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x01, 0x00,
+    0x00, //
+    0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, //
     0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x07, 0x61, 0x00, 0x00, 0x06, 0x2f,
 ];
 
-const SYNC_CONTROL_PAYLOAD: [u8; 13] = [0x01, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x0f];
-const FADER_START_PAYLOAD: [u8; 9] = [0x01, 0x00, 0x0d, 0x00, 0x04, 0x02, 0x02, 0x02, 0x02];
-const CHANNELS_ON_AIR_PAYLOAD: [u8; 14] =
-    [0x01, 0x00, 0x0d, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-const CHANNELS_ON_AIR_EXTENDED_PAYLOAD: [u8; 22] = [
-    0x01, 0x03, 0x0d, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00,
+const SYNC_CONTROL_PAYLOAD: [u8; 13] = [
+    0x01, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x0f,
 ];
-const MEDIA_QUERY_PAYLOAD: [u8; 17] =
-    [0x01, 0x00, 0x0d, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-const YIELD_ACK_PAYLOAD: [u8; 13] = [0x01, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x01];
-const MASTER_HANDOFF_REQUEST_PAYLOAD: [u8; 9] = [0x01, 0x00, 0x0d, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0d];
+const FADER_START_PAYLOAD: [u8; 9] = [0x01, 0x00, 0x0d, 0x00, 0x04, 0x02, 0x02, 0x02, 0x02];
+const CHANNELS_ON_AIR_PAYLOAD: [u8; 14] = [
+    0x01, 0x00, 0x0d, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+const CHANNELS_ON_AIR_EXTENDED_PAYLOAD: [u8; 22] = [
+    0x01, 0x03, 0x0d, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+const MEDIA_QUERY_PAYLOAD: [u8; 17] = [
+    0x01, 0x00, 0x0d, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];
+const YIELD_ACK_PAYLOAD: [u8; 13] = [
+    0x01, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x01,
+];
+const MASTER_HANDOFF_REQUEST_PAYLOAD: [u8; 9] =
+    [0x01, 0x00, 0x0d, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0d];
 const LOAD_TRACK_PAYLOAD: [u8; 0x39] = {
     let mut p = [0u8; 0x39];
     p[0] = 0x01;
@@ -199,8 +271,17 @@ pub struct VirtualCdjSettings {
     pub device_name: String,
     /// The device number to claim; 0 means pick one automatically.
     pub device_number: u8,
-    /// When choosing automatically, try for a real player number (1-4) so we can send status.
+    /// When choosing automatically, act like a real player: take a free player number
+    /// (1-4, highest first) so we can send status, or 7 and above when all four are in
+    /// use (never 5 or 6, which CDJ-3000s use on six-channel mixers). See
+    /// [`crate::player_number`] for how we make way for real players.
     pub use_standard_player_number: bool,
+    /// Send status packets whenever we hold a player number (1-4) in standard mode,
+    /// so we can become tempo master and take part in sync.
+    pub send_status: bool,
+    /// With `use_standard_player_number` and an automatic number above 4: how long a
+    /// player number must stay free before we move into it.
+    pub standard_number_wait: Duration,
     /// Milliseconds between keep-alive announcements (200-2000).
     pub announce_interval_ms: u64,
     /// Milliseconds between status packets when sending status (20-2000).
@@ -221,6 +302,8 @@ impl Default for VirtualCdjSettings {
             device_name: "beat-link".into(),
             device_number: 0,
             use_standard_player_number: false,
+            send_status: false,
+            standard_number_wait: Duration::from_secs(60),
             announce_interval_ms: 1500,
             status_interval_ms: 200,
             tempo_epsilon: 0.0001,
@@ -256,6 +339,15 @@ struct Runtime {
     matching_interfaces: Vec<String>,
 }
 
+/// Why we are changing device number while online.
+#[derive(Debug, Clone, Copy)]
+enum NumberChange {
+    /// Another device wants the player number we are using.
+    Yield { to: Ipv4Addr, number: u8 },
+    /// A player number has been free for a while and we are using a higher one.
+    MoveTo(u8),
+}
+
 struct BeatSender {
     running: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -283,13 +375,17 @@ impl BeatSender {
                     let current_due = snapshot.time_of_beat(snapshot.beat());
                     let next_due = snapshot.time_of_beat(snapshot.beat() + 1);
                     let distance_into_current = snapshot.instant() - current_due;
-                    if distance_into_current < Self::BEAT_THRESHOLD && last_beat_sent != Some(snapshot.beat()) {
+                    if distance_into_current < Self::BEAT_THRESHOLD
+                        && last_beat_sent != Some(snapshot.beat())
+                    {
                         last_beat_sent = Some(v.send_beat_snapshot(&snapshot));
                     }
                     drop(v);
                     let sleep_ms = next_due - metronome::now_ms();
                     if sleep_ms > Self::SLEEP_THRESHOLD {
-                        thread::park_timeout(Duration::from_secs_f64((sleep_ms - Self::SLEEP_THRESHOLD) / 1000.0));
+                        thread::park_timeout(Duration::from_secs_f64(
+                            (sleep_ms - Self::SLEEP_THRESHOLD) / 1000.0,
+                        ));
                     } else if sleep_ms > 0.0 {
                         let target = Instant::now() + Duration::from_secs_f64(sleep_ms / 1000.0);
                         while Instant::now() < target {
@@ -306,7 +402,14 @@ impl BeatSender {
         self.thread.thread().unpark();
     }
 
-    fn shut_down(self) {
+    /// Stop the thread (dropping does the work).
+    fn shut_down(self) {}
+}
+
+impl Drop for BeatSender {
+    // Also covers a sender replaced without an explicit shut_down, which would
+    // otherwise keep sending beats forever.
+    fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.thread.thread().unpark();
     }
@@ -328,6 +431,12 @@ pub struct VirtualCdj {
     claiming_number: AtomicU8,
     claim_rejected: AtomicBool,
     mixer_assigned: AtomicU8,
+    /// Set while we give up our number and claim another without leaving the network.
+    renumbering: AtomicBool,
+    /// Counts starts, so background work from an earlier session can tell it is stale.
+    session: AtomicU32,
+    /// Numbers we recently gave up to other devices.
+    yielded: Mutex<YieldedNumbers>,
     sending_status: Mutex<Option<Arc<AtomicBool>>>,
     metronome: Metronome,
     where_stopped: Mutex<Snapshot>,
@@ -348,6 +457,8 @@ pub struct VirtualCdj {
     saved_keep_alive: Mutex<Option<[u8; 0x36]>>,
     lighting_request: Mutex<[u8; LIGHTING_REQUEST_LENGTH]>,
     opus: Mutex<OpusState>,
+    /// The WAVEFORM COLOR of the media players load tracks from.
+    media_settings: MediaSettings,
     /// Every status update received from a device.
     pub update: ListenerSet<DeviceUpdate>,
     /// The tempo master changed (`None` when there is no master, or we became master).
@@ -358,6 +469,8 @@ pub struct VirtualCdj {
     pub master_beat: ListenerSet<Arc<Beat>>,
     /// Lifecycle: `true` on start, `false` on stop.
     pub lifecycle: ListenerSet<bool>,
+    /// Called with every packet received on the status (update) port.
+    pub raw_packet: ListenerSet<network::RawPacket>,
 }
 
 impl VirtualCdj {
@@ -380,6 +493,9 @@ impl VirtualCdj {
             claiming_number: AtomicU8::new(0),
             claim_rejected: AtomicBool::new(false),
             mixer_assigned: AtomicU8::new(0),
+            renumbering: AtomicBool::new(false),
+            session: AtomicU32::new(0),
+            yielded: Mutex::new(YieldedNumbers::default()),
             sending_status: Mutex::new(None),
             metronome,
             where_stopped: Mutex::new(stopped),
@@ -400,11 +516,13 @@ impl VirtualCdj {
             saved_keep_alive: Mutex::new(None),
             lighting_request: Mutex::new(lighting_request_packet()),
             opus: Mutex::new(OpusState::default()),
+            media_settings: MediaSettings::new(),
             update: ListenerSet::new(),
             master_changed: ListenerSet::new(),
             tempo_changed: ListenerSet::new(),
             master_beat: ListenerSet::new(),
             lifecycle: ListenerSet::new(),
+            raw_packet: ListenerSet::new(),
         });
         vcdj.set_device_name("beat-link");
         vcdj.wire_listeners();
@@ -413,19 +531,34 @@ impl VirtualCdj {
 
     fn wire_listeners(&self) {
         let w = self.me.clone();
-        self.device_finder.special_announcement.add(move |s: &SpecialAnnouncement| {
-            if let Some(v) = w.upgrade() {
-                v.handle_special_announcement(s);
-            }
-        });
-        let w = self.me.clone();
-        self.device_finder.keep_alive.add(move |a: &DeviceAnnouncement| {
-            if let Some(v) = w.upgrade() {
-                if v.is_running() && v.mode() != CompatibilityMode::OpusLighting && a.number == v.device_number() {
-                    v.defend_device_number(a.address);
+        self.device_finder
+            .special_announcement
+            .add(move |s: &SpecialAnnouncement| {
+                if let Some(v) = w.upgrade() {
+                    v.handle_special_announcement(s);
                 }
-            }
-        });
+            });
+        let w = self.me.clone();
+        self.device_finder
+            .keep_alive
+            .add(move |a: &DeviceAnnouncement| {
+                if let Some(v) = w.upgrade() {
+                    if v.is_running()
+                        && v.mode() != CompatibilityMode::OpusLighting
+                        && a.number == v.device_number()
+                    {
+                        v.defend_or_yield(a.address, a.number);
+                    }
+                }
+            });
+        let w = self.me.clone();
+        self.device_finder
+            .device_lost
+            .add(move |a: &DeviceAnnouncement| {
+                if let Some(v) = w.upgrade() {
+                    v.forget_device(a.address, a.number);
+                }
+            });
         let w = self.me.clone();
         self.device_finder.lifecycle.add(move |started| {
             if !*started {
@@ -443,7 +576,10 @@ impl VirtualCdj {
                 if v.is_running() {
                     beat.tempo_master = v
                         .tempo_master()
-                        .map(|m| m.address() == beat.header.address && m.device_number() == beat.device_number())
+                        .map(|m| {
+                            m.address() == beat.header.address
+                                && m.device_number() == beat.device_number()
+                        })
                         .unwrap_or(false);
                     if let Some(status) = v.latest_status_for_number(beat.device_number()) {
                         beat.synced = status.is_synced();
@@ -532,7 +668,11 @@ impl VirtualCdj {
     }
 
     pub fn device_name(&self) -> String {
-        util::read_name(&self.keep_alive.lock()[..], DEVICE_NAME_OFFSET, DEVICE_NAME_LENGTH)
+        util::read_name(
+            &self.keep_alive.lock()[..],
+            DEVICE_NAME_OFFSET,
+            DEVICE_NAME_LENGTH,
+        )
     }
 
     /// The device number we are using (0 when not yet assigned).
@@ -543,7 +683,9 @@ impl VirtualCdj {
     /// Choose the device number to claim on the next start (0 for automatic).
     pub fn set_device_number(&self, number: u8) -> Result<(), VirtualCdjError> {
         if self.is_running() {
-            return Err(VirtualCdjError::IllegalState("Can't change device number once started.".into()));
+            return Err(VirtualCdjError::IllegalState(
+                "Can't change device number once started.".into(),
+            ));
         }
         self.keep_alive.lock()[DEVICE_NUMBER_OFFSET] = number;
         self.settings.lock().device_number = number;
@@ -579,9 +721,28 @@ impl VirtualCdj {
         self.runtime.read().as_ref().map(|r| r.interface.broadcast)
     }
 
+    /// The DJ Link interface we are using.
+    pub fn interface(&self) -> Option<InterfaceAddress> {
+        self.runtime.read().as_ref().map(|r| r.interface.clone())
+    }
+
+    /// Send a packet from our status port (50002), as replies to players are sent.
+    pub fn send_from_update_port(&self, packet: &[u8], dest: SocketAddrV4) -> io::Result<()> {
+        let rt = self.runtime.read();
+        let rt = rt
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Virtual CDJ is not running"))?;
+        rt.socket.send_to(packet, dest)?;
+        Ok(())
+    }
+
     /// Names of the interfaces that are on the DJ Link network (more than one is trouble).
     pub fn matching_interfaces(&self) -> Vec<String> {
-        self.runtime.read().as_ref().map(|r| r.matching_interfaces.clone()).unwrap_or_default()
+        self.runtime
+            .read()
+            .as_ref()
+            .map(|r| r.matching_interfaces.clone())
+            .unwrap_or_default()
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -596,6 +757,8 @@ impl VirtualCdj {
         let result = self.start_internal();
         self.transitioning.store(false, Ordering::SeqCst);
         if result.is_ok() {
+            self.start_status_if_wanted();
+            self.watch_for_free_player_numbers();
             self.lifecycle.deliver(&true);
         }
         result
@@ -603,6 +766,17 @@ impl VirtualCdj {
 
     fn start_internal(&self) -> Result<(), VirtualCdjError> {
         let me = self.me.upgrade().ok_or(VirtualCdjError::NotRunning)?;
+        self.session.fetch_add(1, Ordering::SeqCst);
+        // A number change from the previous session stops as soon as it finds the
+        // network gone; let it finish before we start claiming.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.renumbering.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.renumbering.store(false, Ordering::SeqCst);
+        // Nothing from a previous session may leak into this one.
+        self.updates.write().clear();
+        self.set_tempo_master(None);
         self.device_finder.start()?;
         let settings = self.settings();
         let deadline = Instant::now() + settings.device_wait;
@@ -610,32 +784,19 @@ impl VirtualCdj {
             thread::sleep(Duration::from_millis(100));
         }
         let devices = self.device_finder.current_devices();
-        let Some(a_device) = devices.first() else {
+        if devices.is_empty() {
             log::warn!("No DJ Link devices found, giving up");
             return Err(VirtualCdjError::NoDevices);
-        };
+        }
         let (interface, matching) = match &self.device_finder.config().forced_interface {
             Some(forced) => (forced.clone(), vec![forced.interface_name.clone()]),
-            None => {
-                let matches = network::matching_addresses(a_device.address);
-                let Some(first) = matches.first().cloned() else {
-                    log::warn!("Unable to find network interface to communicate with {a_device:?}, giving up.");
-                    for line in network::describe_interfaces() {
-                        log::warn!("  {line}");
-                    }
-                    return Err(VirtualCdjError::NoMatchingInterface(a_device.address));
-                };
-                let names: Vec<String> = matches.iter().map(|m| m.interface_name.clone()).collect();
-                let unique: HashSet<&String> = names.iter().collect();
-                if unique.len() > 1 {
-                    log::warn!(
-                        "Multiple network interfaces see the DJ Link network ({names:?}); this will likely cause duplicate packets."
-                    );
-                }
-                (first, names)
-            }
+            None => self.choose_interface(&devices)?,
         };
-        log::info!("Using interface {} with address {}", interface.interface_name, interface.address);
+        log::info!(
+            "Using interface {} with address {}",
+            interface.interface_name,
+            interface.address
+        );
         let mode = if devices.iter().any(|d| d.is_opus_quad()) {
             if self.archives.using_device_library_plus() {
                 log::info!("Found an Opus Quad and have a Device Library Plus key: joining in Opus Quad Device Library Plus mode.");
@@ -655,39 +816,67 @@ impl VirtualCdj {
             *ka = REKORDBOX_KEEP_ALIVE_TEMPLATE;
             let mut lr = self.lighting_request.lock();
             *lr = lighting_request_packet();
-            if let Some(mac) = interface.hardware_address {
-                lr[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&mac);
-            }
-            lr[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4].copy_from_slice(&interface.address.octets());
+            lr[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6]
+                .copy_from_slice(&interface.announced_hardware_address());
+            lr[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4]
+                .copy_from_slice(&interface.address.octets());
         }
         {
             let mut ka = self.keep_alive.lock();
-            if let Some(mac) = interface.hardware_address {
-                ka[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6].copy_from_slice(&mac);
-            }
-            ka[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4].copy_from_slice(&interface.address.octets());
+            ka[MAC_ADDRESS_OFFSET..MAC_ADDRESS_OFFSET + 6]
+                .copy_from_slice(&interface.announced_hardware_address());
+            ka[IP_ADDRESS_OFFSET..IP_ADDRESS_OFFSET + 4]
+                .copy_from_slice(&interface.address.octets());
         }
-        let socket = Arc::new(network::bind_udp(SocketAddrV4::new(
+        let socket = match network::bind_udp(SocketAddrV4::new(
             interface.address,
             self.device_finder.config().ports.update,
-        ))?);
+        )) {
+            Ok(socket) => Arc::new(socket),
+            Err(e) => {
+                // Undo the lighting-mode keep-alive, or the next start would pose
+                // as rekordbox and request its device number.
+                self.restore_keep_alive();
+                *self.mode.lock() = CompatibilityMode::Standard;
+                return Err(e.into());
+            }
+        };
+        // Make sure our broadcasts leave through the DJ Link interface even when other
+        // interfaces share its subnet (as every link-local interface does).
+        if let Err(e) = network::pin_to_interface(&socket, &interface) {
+            log::warn!(
+                "Unable to pin the virtual CDJ socket to {}: {e}",
+                interface.interface_name
+            );
+        }
+        if let Err(e) = network::enable_arrival_time(&socket) {
+            log::warn!("Unable to learn when status packets arrive: {e}");
+        }
+        self.device_finder
+            .set_preferred_interface(interface.resolved_index());
         self.device_finder.add_ignored_address(interface.address);
         if mode == CompatibilityMode::OpusLighting {
             // Our own broadcasts come back to us from the broadcast address.
             self.device_finder.add_ignored_address(interface.broadcast);
         }
-        *self.runtime.write() = Some(Runtime { socket: socket.clone(), interface: interface.clone(), matching_interfaces: matching });
+        *self.runtime.write() = Some(Runtime {
+            socket: socket.clone(),
+            interface: interface.clone(),
+            matching_interfaces: matching,
+        });
         self.running.store(true, Ordering::SeqCst);
 
         let claimed = match mode {
             CompatibilityMode::OpusLighting => self.self_assign_rekordbox_number(),
-            _ => self.claim_device_number(),
+            _ => self.claim_device_number(HashSet::new()),
         };
         if !claimed {
             log::warn!("Unable to allocate a device number for the Virtual CDJ, giving up.");
+            self.device_finder.set_preferred_interface(None);
             self.device_finder.remove_ignored_address(interface.address);
             if mode == CompatibilityMode::OpusLighting {
-                self.device_finder.remove_ignored_address(interface.broadcast);
+                self.device_finder
+                    .remove_ignored_address(interface.broadcast);
             }
             *self.runtime.write() = None;
             self.running.store(false, Ordering::SeqCst);
@@ -695,24 +884,44 @@ impl VirtualCdj {
             *self.mode.lock() = CompatibilityMode::Standard;
             return Err(VirtualCdjError::ClaimFailed);
         }
-        log::info!("Virtual CDJ using device number {} in {} mode", self.device_number(), mode.description());
+        log::info!(
+            "Virtual CDJ using device number {} in {} mode",
+            self.device_number(),
+            mode.description()
+        );
         self.archives.set_active(mode.is_opus());
 
         // Status receiver.
         let w = Arc::downgrade(&me);
         let rsock = socket.clone();
         thread::Builder::new().name("beat-link VirtualCdj status receiver".into()).spawn(move || {
-            let mut buffer = [0u8; 1024];
+            network::prioritize_receiver_thread();
+            let mut buffer = [0u8; network::MAX_PACKET_SIZE];
             loop {
                 let Some(v) = w.upgrade() else { break };
-                if !v.running.load(Ordering::SeqCst) || !v.is_same_socket(&rsock) {
+                if !v.owns_socket(&rsock) {
                     break;
                 }
-                match rsock.recv_from(&mut buffer) {
-                    Ok((len, from)) => {
+                match network::recv_arrival(&rsock, &mut buffer) {
+                    Ok(network::Arrival { len, from, time, .. }) => {
+                        // We may have been stopped (or restarted) while blocked in recv.
+                        if !v.owns_socket(&rsock) {
+                            break;
+                        }
                         if let Some(addr) = network::ipv4_of(&from) {
+                            if !v.raw_packet.is_empty() {
+                                v.raw_packet.deliver(&network::RawPacket {
+                                    port: util::UPDATE_PORT,
+                                    address: addr,
+                                    interface: v.device_finder.preferred_interface(),
+                                    bytes: buffer[..len].to_vec(),
+                                });
+                            }
                             if Some(addr) != v.local_address() {
-                                if let Some(update) = v.build_update(&buffer[..len], addr) {
+                                if let Some(mut update) = v.build_update(&buffer[..len], addr) {
+                                    if let Some(t) = time {
+                                        update.set_timestamp(t);
+                                    }
                                     v.process_update(update);
                                 }
                             }
@@ -734,33 +943,88 @@ impl VirtualCdj {
         // Keep-alive announcer.
         let w = Arc::downgrade(&me);
         let asock = socket;
-        thread::Builder::new().name("beat-link VirtualCdj announcement sender".into()).spawn(move || loop {
-            let Some(v) = w.upgrade() else { break };
-            if !v.running.load(Ordering::SeqCst) || !v.is_same_socket(&asock) {
-                break;
-            }
-            let packet = *v.keep_alive.lock();
-            let interval = v.settings.lock().announce_interval_ms;
-            let dest = v.broadcast_address().unwrap_or(Ipv4Addr::BROADCAST);
-            let port = v.device_finder.config().ports.announcement;
-            let lighting = (v.mode() == CompatibilityMode::OpusLighting)
-                .then(|| (*v.lighting_request.lock(), v.device_finder.config().ports.update));
-            drop(v);
-            if let Err(e) = asock.send_to(&packet, SocketAddrV4::new(dest, port)) {
-                log::warn!("Unable to send announcement packet: {e}");
-            }
-            if let Some((request, update_port)) = lighting {
-                if let Err(e) = asock.send_to(&request, SocketAddrV4::new(dest, update_port)) {
-                    log::warn!("Unable to send rekordbox lighting request packet: {e}");
+        thread::Builder::new()
+            .name("beat-link VirtualCdj announcement sender".into())
+            .spawn(move || loop {
+                let Some(v) = w.upgrade() else { break };
+                if !v.running.load(Ordering::SeqCst) || !v.is_same_socket(&asock) {
+                    break;
                 }
-            }
-            thread::sleep(Duration::from_millis(interval));
-        })?;
+                let packet = *v.keep_alive.lock();
+                let interval = v.settings.lock().announce_interval_ms;
+                let dest = v.broadcast_address().unwrap_or(Ipv4Addr::BROADCAST);
+                let port = v.device_finder.config().ports.announcement;
+                let lighting = (v.mode() == CompatibilityMode::OpusLighting).then(|| {
+                    (
+                        *v.lighting_request.lock(),
+                        v.device_finder.config().ports.update,
+                    )
+                });
+                // While changing number we are not announcing any number at all.
+                let paused = v.renumbering.load(Ordering::SeqCst);
+                drop(v);
+                if !paused {
+                    if let Err(e) = asock.send_to(&packet, SocketAddrV4::new(dest, port)) {
+                        log::warn!("Unable to send announcement packet: {e}");
+                    }
+                }
+                if let Some((request, update_port)) = lighting {
+                    if let Err(e) = asock.send_to(&request, SocketAddrV4::new(dest, update_port)) {
+                        log::warn!("Unable to send rekordbox lighting request packet: {e}");
+                    }
+                }
+                thread::sleep(Duration::from_millis(interval));
+            })?;
         Ok(())
     }
 
+    /// Pick the local interface that is really on the DJ Link network, preferring the
+    /// one the devices are heard on over a mere subnet match.
+    fn choose_interface(
+        &self,
+        devices: &[DeviceAnnouncement],
+    ) -> Result<(InterfaceAddress, Vec<String>), VirtualCdjError> {
+        let addresses: Vec<Ipv4Addr> = devices.iter().map(|d| d.address).collect();
+        let heard = self.device_finder.devices_heard_per_interface();
+        let Some(choice) =
+            network::choose_interface(&network::interface_addresses(), &addresses, &heard)
+        else {
+            log::warn!(
+                "Unable to find network interface to communicate with {:?}, giving up.",
+                devices[0]
+            );
+            for line in network::describe_interfaces() {
+                log::warn!("  {line}");
+            }
+            return Err(VirtualCdjError::NoMatchingInterface(addresses[0]));
+        };
+        if !choice.ignored.is_empty() {
+            log::info!(
+                "Not using {:?}: they share the DJ Link subnet, but no DJ Link packets arrive on them.",
+                choice.ignored
+            );
+        }
+        if choice.receiving.len() > 1 {
+            log::warn!(
+                "DJ Link packets arrive on multiple network interfaces ({:?}); using {} and ignoring duplicate copies from the others.",
+                choice.receiving,
+                choice.chosen.interface_name
+            );
+        }
+        Ok((choice.chosen, choice.receiving))
+    }
+
     fn is_same_socket(&self, s: &Arc<UdpSocket>) -> bool {
-        self.runtime.read().as_ref().map(|r| Arc::ptr_eq(&r.socket, s)).unwrap_or(false)
+        self.runtime
+            .read()
+            .as_ref()
+            .map(|r| Arc::ptr_eq(&r.socket, s))
+            .unwrap_or(false)
+    }
+
+    /// Whether a receiver reading `s` belongs to the current, running session.
+    fn owns_socket(&self, s: &Arc<UdpSocket>) -> bool {
+        self.running.load(Ordering::SeqCst) && self.is_same_socket(s)
     }
 
     /// Leave the network.
@@ -770,20 +1034,26 @@ impl VirtualCdj {
         }
         self.transitioning.store(true, Ordering::SeqCst);
         let _ = self.set_sending_status(false);
-        self.updates.write().clear();
-        self.set_tempo_master(None);
         let mode = self.mode();
         if let Some(rt) = self.runtime.write().take() {
-            self.device_finder.remove_ignored_address(rt.interface.address);
+            self.device_finder.set_preferred_interface(None);
+            self.device_finder
+                .remove_ignored_address(rt.interface.address);
             if mode == CompatibilityMode::OpusLighting {
-                self.device_finder.remove_ignored_address(rt.interface.broadcast);
+                self.device_finder
+                    .remove_ignored_address(rt.interface.broadcast);
             }
         }
         self.running.store(false, Ordering::SeqCst);
+        // Cleared after giving up the socket, so an update the receiver was already
+        // processing cannot put stale state back.
+        self.updates.write().clear();
+        self.set_tempo_master(None);
         self.archives.set_active(false);
         self.restore_keep_alive();
         *self.mode.lock() = CompatibilityMode::Standard;
         *self.opus.lock() = OpusState::default();
+        self.media_settings.clear();
         let configured = self.settings.lock().device_number;
         self.keep_alive.lock()[DEVICE_NUMBER_OFFSET] = configured;
         self.transitioning.store(false, Ordering::SeqCst);
@@ -795,37 +1065,57 @@ impl VirtualCdj {
     fn send_announcement_port(&self, packet: &[u8], dest: Ipv4Addr) -> io::Result<()> {
         let rt = self.runtime.read();
         let rt = rt.as_ref().ok_or_else(|| io::Error::other("not running"))?;
-        rt.socket.send_to(packet, SocketAddrV4::new(dest, self.device_finder.config().ports.announcement))?;
+        rt.socket.send_to(
+            packet,
+            SocketAddrV4::new(dest, self.device_finder.config().ports.announcement),
+        )?;
         Ok(())
     }
 
-    fn self_assign_device_number(&self) -> bool {
+    /// Pick a device number to claim, skipping the numbers in `tried` (claims that
+    /// another device rejected). See [`player_number::self_assignment_order`].
+    fn self_assign_device_number(&self, tried: &HashSet<u8>) -> bool {
         let settings = self.settings();
         let watch = settings.self_assignment_watch_period.as_millis() as u64;
         loop {
             let now = crate::clock::current_time_millis();
             let started = self.device_finder.first_device_time().unwrap_or(now);
-            if now.saturating_sub(started) >= watch {
+            let remaining = remaining_watch_ms(now, started, watch);
+            if remaining == 0 {
                 break;
             }
-            thread::sleep(Duration::from_millis(watch - (now - started)));
+            thread::sleep(Duration::from_millis(remaining));
         }
-        if self.claiming_number.load(Ordering::SeqCst) == 0 && !settings.use_standard_player_number {
-            self.claiming_number.store(6, Ordering::SeqCst);
-        }
-        let used: HashSet<u8> = self.device_finder.current_devices().iter().map(|d| d.number).collect();
-        let starting = self.claiming_number.load(Ordering::SeqCst) + 1;
-        for candidate in starting..16 {
-            if !used.contains(&candidate) {
+        let want_player_number =
+            settings.use_standard_player_number && self.mode() == CompatibilityMode::Standard;
+        let mut unavailable = self.numbers_in_use();
+        unavailable.extend(tried);
+        match player_number::choose_device_number(want_player_number, &unavailable) {
+            Some(candidate) => {
                 self.claiming_number.store(candidate, Ordering::SeqCst);
-                if settings.use_standard_player_number && candidate > 4 {
-                    log::warn!("Unable to self-assign a standard player number, all are in use. Trying {candidate}.");
+                if want_player_number && !player_number::is_standard_player_number(candidate) {
+                    log::info!("Players 1-4 are all in use, so trying device number {candidate} until one is free.");
                 }
-                return true;
+                true
+            }
+            None => {
+                log::warn!("Found no unused device numbers, giving up.");
+                false
             }
         }
-        log::warn!("Found no unused device numbers between {starting} and 15, giving up.");
-        false
+    }
+
+    /// Numbers we should not claim: those other devices are using, and those we
+    /// recently gave up to a player that wanted them.
+    fn numbers_in_use(&self) -> HashSet<u8> {
+        let mut used: HashSet<u8> = self
+            .device_finder
+            .current_devices()
+            .iter()
+            .map(|d| d.number)
+            .collect();
+        used.extend(self.yielded.lock().held(Instant::now()));
+        used
     }
 
     /// Put back our normal keep-alive packet after posing as rekordbox.
@@ -841,13 +1131,27 @@ impl VirtualCdj {
         let watch = self.settings().self_assignment_watch_period.as_millis() as u64;
         let now = crate::clock::current_time_millis();
         let started = self.device_finder.first_device_time().unwrap_or(now);
-        if now.saturating_sub(started) < watch {
-            thread::sleep(Duration::from_millis(watch - (now - started)));
+        let remaining = remaining_watch_ms(now, started, watch);
+        if remaining > 0 {
+            thread::sleep(Duration::from_millis(remaining));
         }
-        let used: HashSet<u8> = self.device_finder.current_devices().iter().map(|d| d.number).collect();
+        let used: HashSet<u8> = self
+            .device_finder
+            .current_devices()
+            .iter()
+            .map(|d| d.number)
+            .collect();
         let current = self.keep_alive.lock()[DEVICE_NUMBER_OFFSET];
-        let preferred = if current == 0 { REKORDBOX_DEVICE_NUMBER } else { current };
-        let chosen = if used.contains(&preferred) { (0x13..0x28).find(|n| !used.contains(n)) } else { Some(preferred) };
+        let preferred = if current == 0 {
+            REKORDBOX_DEVICE_NUMBER
+        } else {
+            current
+        };
+        let chosen = if used.contains(&preferred) {
+            (0x13..0x28).find(|n| !used.contains(n))
+        } else {
+            Some(preferred)
+        };
         match chosen {
             Some(n) => {
                 self.keep_alive.lock()[DEVICE_NUMBER_OFFSET] = n;
@@ -860,17 +1164,27 @@ impl VirtualCdj {
         }
     }
 
-    fn claim_device_number(&self) -> bool {
+    /// Claim a device number: the configured one, or (when that is 0) one we choose,
+    /// never choosing a number in `avoid`.
+    fn claim_device_number(&self, avoid: HashSet<u8>) -> bool {
         let settings = self.settings();
         let name = self.device_name();
         let Some((broadcast, local, mac)) = self.runtime.read().as_ref().map(|r| {
-            (r.interface.broadcast, r.interface.address, r.interface.hardware_address.unwrap_or_default())
+            (
+                r.interface.broadcast,
+                r.interface.address,
+                r.interface.announced_hardware_address(),
+            )
         }) else {
             return false;
         };
         self.claim_rejected.store(false, Ordering::SeqCst);
         self.mixer_assigned.store(0, Ordering::SeqCst);
-        let hello = announcement_packet(PacketType::DeviceHello, &name, &[0x01, 0x04, 0x00, 0x26, 0x01, 0x40]);
+        let hello = announcement_packet(
+            PacketType::DeviceHello,
+            &name,
+            &[0x01, 0x04, 0x00, 0x26, 0x01, 0x40],
+        );
         for _ in 0..3 {
             if let Err(e) = self.send_announcement_port(&hello, broadcast) {
                 log::warn!("Unable to send hello packet: {e}");
@@ -880,13 +1194,18 @@ impl VirtualCdj {
         }
         let requested = self.device_number();
         self.claiming_number.store(requested, Ordering::SeqCst);
+        let mut tried = avoid;
         'self_assign: loop {
-            if requested == 0 && !self.self_assign_device_number() {
+            if requested == 0 && !self.self_assign_device_number(&tried) {
                 self.claiming_number.store(0, Ordering::SeqCst);
                 return false;
             }
             // Stage 1.
-            let mut stage1 = announcement_packet(PacketType::DeviceNumberStage1, &name, &[0x01, 0x03, 0x00, 0x2c, 0x0d, 0x01, 0, 0, 0, 0, 0, 0]);
+            let mut stage1 = announcement_packet(
+                PacketType::DeviceNumberStage1,
+                &name,
+                &[0x01, 0x03, 0x00, 0x2c, 0x0d, 0x01, 0, 0, 0, 0, 0, 0],
+            );
             stage1[0x26..0x2c].copy_from_slice(&mac);
             for i in 1..=3u8 {
                 if self.mixer_assigned.load(Ordering::SeqCst) != 0 {
@@ -900,6 +1219,7 @@ impl VirtualCdj {
                 thread::sleep(settings.claim_interval);
                 if self.claim_rejected.swap(false, Ordering::SeqCst) {
                     if requested == 0 {
+                        tried.insert(self.claiming_number.load(Ordering::SeqCst));
                         continue 'self_assign;
                     }
                     log::warn!("Unable to use device number {requested}, another device has it.");
@@ -911,7 +1231,9 @@ impl VirtualCdj {
             let mut stage2 = announcement_packet(
                 PacketType::DeviceNumberStage2,
                 &name,
-                &[0x01, 0x03, 0x00, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0d, 0x00, 0x01, 0x00],
+                &[
+                    0x01, 0x03, 0x00, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0d, 0x00, 0x01, 0x00,
+                ],
             );
             stage2[0x24..0x28].copy_from_slice(&local.octets());
             stage2[0x28..0x2e].copy_from_slice(&mac);
@@ -929,6 +1251,7 @@ impl VirtualCdj {
                 thread::sleep(settings.claim_interval);
                 if self.claim_rejected.swap(false, Ordering::SeqCst) {
                     if requested == 0 {
+                        tried.insert(self.claiming_number.load(Ordering::SeqCst));
                         continue 'self_assign;
                     }
                     log::warn!("Unable to use device number {requested}, another device has it.");
@@ -941,7 +1264,11 @@ impl VirtualCdj {
                 self.claiming_number.store(assigned, Ordering::SeqCst);
             }
             // Stage 3.
-            let mut stage3 = announcement_packet(PacketType::DeviceNumberStage3, &name, &[0x01, 0x03, 0x00, 0x26, 0x0d, 0x00]);
+            let mut stage3 = announcement_packet(
+                PacketType::DeviceNumberStage3,
+                &name,
+                &[0x01, 0x03, 0x00, 0x26, 0x0d, 0x00],
+            );
             stage3[0x24] = self.claiming_number.load(Ordering::SeqCst);
             for i in 1..=3u8 {
                 if self.mixer_assigned.load(Ordering::SeqCst) != 0 {
@@ -955,6 +1282,7 @@ impl VirtualCdj {
                 thread::sleep(settings.claim_interval);
                 if self.claim_rejected.swap(false, Ordering::SeqCst) {
                     if requested == 0 {
+                        tried.insert(self.claiming_number.load(Ordering::SeqCst));
                         continue 'self_assign;
                     }
                     log::warn!("Unable to use device number {requested}, another device has it.");
@@ -971,30 +1299,196 @@ impl VirtualCdj {
     }
 
     fn request_number_from_mixer(&self, mixer: Ipv4Addr) {
-        let Some((local, mac)) =
-            self.runtime.read().as_ref().map(|r| (r.interface.address, r.interface.hardware_address.unwrap_or_default()))
-        else {
+        let Some((local, mac)) = self.runtime.read().as_ref().map(|r| {
+            (
+                r.interface.address,
+                r.interface.announced_hardware_address(),
+            )
+        }) else {
             return;
         };
-        let mut packet = announcement_packet(PacketType::DeviceNumberStage2, &self.device_name(), &[0x01, 0x02, 0x00, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00]);
+        let mut packet = announcement_packet(
+            PacketType::DeviceNumberStage2,
+            &self.device_name(),
+            &[
+                0x01, 0x02, 0x00, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00,
+            ],
+        );
         packet[0x0b] = 0x01;
         packet[0x24..0x28].copy_from_slice(&local.octets());
         packet[0x28..0x2e].copy_from_slice(&mac);
         packet[0x2f] = 1;
-        packet[0x31] = if self.settings.lock().device_number == 0 { 1 } else { 2 };
+        packet[0x31] = if self.settings.lock().device_number == 0 {
+            1
+        } else {
+            2
+        };
         if let Err(e) = self.send_announcement_port(&packet, mixer) {
             log::warn!("Unable to send device number request to mixer: {e}");
         }
     }
 
     fn defend_device_number(&self, invader: Ipv4Addr) {
-        let Some(local) = self.local_address() else { return };
-        let mut packet = announcement_packet(PacketType::DeviceNumberInUse, &self.device_name(), &[0x01, 0x02, 0x00, 0x29, 0, 0, 0, 0, 0]);
+        let Some(local) = self.local_address() else {
+            return;
+        };
+        let mut packet = announcement_packet(
+            PacketType::DeviceNumberInUse,
+            &self.device_name(),
+            &[0x01, 0x02, 0x00, 0x29, 0, 0, 0, 0, 0],
+        );
         packet[0x24] = self.device_number();
         packet[0x25..0x29].copy_from_slice(&local.octets());
         log::info!("Defending our device number against {invader}");
         if let Err(e) = self.send_announcement_port(&packet, invader) {
             log::error!("Unable to send device defense packet: {e}");
+        }
+    }
+
+    /// Another device wants the number we are using. Real players come first, so we
+    /// give up a player number we chose ourselves; any other number we defend.
+    fn defend_or_yield(&self, other: Ipv4Addr, number: u8) {
+        if self.gives_way_to_players() {
+            self.change_device_number(NumberChange::Yield { to: other, number });
+        } else {
+            self.defend_device_number(other);
+        }
+    }
+
+    /// Whether we hand our number over when another device wants it: when we chose a
+    /// player number (1-4) ourselves in standard mode.
+    fn gives_way_to_players(&self) -> bool {
+        self.settings.lock().device_number == 0
+            && self.mode() == CompatibilityMode::Standard
+            && player_number::is_standard_player_number(self.device_number())
+    }
+
+    /// Whether we are giving up our device number and claiming another, which takes
+    /// a few seconds. We stay on the network meanwhile but announce no number.
+    pub fn is_changing_number(&self) -> bool {
+        self.renumbering.load(Ordering::SeqCst)
+    }
+
+    /// Stop acting as a player and claim another device number in the background,
+    /// without leaving the network. If no number can be claimed, we stop.
+    fn change_device_number(&self, change: NumberChange) {
+        if !self.is_running()
+            || self
+                .renumbering
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return;
+        }
+        let old = self.device_number();
+        let avoid: HashSet<u8> = match change {
+            NumberChange::Yield { to, number } => {
+                log::info!("The device at {to} wants device number {number}, so we are giving it up and choosing another.");
+                self.yielded.lock().record(number, Instant::now());
+                HashSet::new()
+            }
+            NumberChange::MoveTo(number) => {
+                log::info!("Player number {number} is free, so we are moving to it from device number {old}.");
+                player_number::STANDARD_PLAYER_NUMBERS
+                    .filter(|n| *n != number)
+                    .collect()
+            }
+        };
+        let _ = self.set_sending_status(false);
+        self.master.store(false, Ordering::SeqCst);
+        self.next_master.store(0xff, Ordering::SeqCst);
+        self.keep_alive.lock()[DEVICE_NUMBER_OFFSET] = 0;
+        let session = self.session.load(Ordering::SeqCst);
+        let w = self.me.clone();
+        let spawned = thread::Builder::new()
+            .name("beat-link VirtualCdj number change".into())
+            .spawn(move || {
+                let Some(v) = w.upgrade() else { return };
+                let claimed = v.claim_device_number(avoid);
+                let still_current =
+                    v.session.load(Ordering::SeqCst) == session && v.running.load(Ordering::SeqCst);
+                v.renumbering.store(false, Ordering::SeqCst);
+                if !still_current {
+                    return;
+                }
+                if claimed {
+                    log::info!("Virtual CDJ now using device number {}", v.device_number());
+                    v.start_status_if_wanted();
+                } else {
+                    log::warn!("Unable to claim another device number, leaving the network.");
+                    v.stop();
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("Unable to change device number, leaving the network: {e}");
+            self.renumbering.store(false, Ordering::SeqCst);
+            self.stop();
+        }
+    }
+
+    /// Send status (act as a player) if the settings ask for it and we hold a player
+    /// number in standard mode.
+    fn start_status_if_wanted(&self) {
+        if !self.settings.lock().send_status {
+            return;
+        }
+        let mode = self.mode();
+        if mode != CompatibilityMode::Standard {
+            log::info!(
+                "Not sending status packets: that is impossible in {} mode.",
+                mode.description()
+            );
+            return;
+        }
+        let number = self.device_number();
+        if !player_number::is_standard_player_number(number) {
+            return;
+        }
+        match self.set_sending_status(true) {
+            Ok(()) => log::info!("Acting as player {number}: sending status packets."),
+            Err(e) => log::warn!("Unable to send status packets: {e}"),
+        }
+    }
+
+    /// While we use a number above 4 that we chose ourselves, wait for a player number
+    /// to stay free for `standard_number_wait`, then move into it.
+    fn watch_for_free_player_numbers(&self) {
+        let settings = self.settings();
+        if !settings.use_standard_player_number
+            || settings.device_number != 0
+            || self.mode() != CompatibilityMode::Standard
+        {
+            return;
+        }
+        let session = self.session.load(Ordering::SeqCst);
+        let w = self.me.clone();
+        let spawned = thread::Builder::new()
+            .name("beat-link VirtualCdj player number watch".into())
+            .spawn(move || {
+                let mut watch = FreeNumberWatch::default();
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    let Some(v) = w.upgrade() else { break };
+                    if v.session.load(Ordering::SeqCst) != session
+                        || !v.running.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    if v.is_changing_number()
+                        || player_number::is_standard_player_number(v.device_number())
+                    {
+                        watch.reset();
+                        continue;
+                    }
+                    let wait = v.settings.lock().standard_number_wait;
+                    if let Some(number) = watch.observe(Instant::now(), &v.numbers_in_use(), wait) {
+                        watch.reset();
+                        v.change_device_number(NumberChange::MoveTo(number));
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("Unable to watch for free player numbers: {e}");
         }
     }
 
@@ -1007,12 +1501,12 @@ impl VirtualCdj {
             PacketType::DeviceNumberStage1 => {}
             PacketType::DeviceNumberStage2 => {
                 if data.len() > 0x2e && self.is_running() && data[0x2e] == self.device_number() {
-                    self.defend_device_number(s.address);
+                    self.defend_or_yield(s.address, data[0x2e]);
                 }
             }
             PacketType::DeviceNumberStage3 => {
                 if data.len() > 0x24 && self.is_running() && data[0x24] == self.device_number() {
-                    self.defend_device_number(s.address);
+                    self.defend_or_yield(s.address, data[0x24]);
                 }
             }
             PacketType::DeviceNumberWillAssign => {
@@ -1026,7 +1520,10 @@ impl VirtualCdj {
                 }
             }
             PacketType::DeviceNumberAssignmentFinished => {
-                self.mixer_assigned.store(self.claiming_number.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.mixer_assigned.store(
+                    self.claiming_number.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
             }
             PacketType::DeviceNumberInUse => {
                 if data.len() <= 0x24 {
@@ -1036,10 +1533,22 @@ impl VirtualCdj {
                 if defended == 0 {
                     log::warn!("Ignoring unexplained attempt to defend device 0.");
                 } else if defended == self.claiming_number.load(Ordering::SeqCst) {
-                    log::warn!("Another device is defending device number {defended}, so we can't use it.");
+                    log::warn!(
+                        "Another device is defending device number {defended}, so we can't use it."
+                    );
                     self.claim_rejected.store(true, Ordering::SeqCst);
+                } else if self.is_running()
+                    && defended == self.device_number()
+                    && self.gives_way_to_players()
+                {
+                    self.change_device_number(NumberChange::Yield {
+                        to: s.address,
+                        number: defended,
+                    });
                 } else if self.is_running() && defended == self.device_number() {
-                    log::warn!("Another device has claimed it owns our device number, shutting down.");
+                    log::warn!(
+                        "Another device has claimed it owns our device number, shutting down."
+                    );
                     let w = self.me.clone();
                     thread::spawn(move || {
                         if let Some(v) = w.upgrade() {
@@ -1057,10 +1566,12 @@ impl VirtualCdj {
     fn build_update(&self, data: &[u8], address: Ipv4Addr) -> Option<DeviceUpdate> {
         let mode = self.mode();
         match util::validate_header(data, util::UPDATE_PORT)? {
-            PacketType::MixerStatus => MixerStatus::parse(data, address).ok().map(|m| DeviceUpdate::Mixer(Arc::new(m))),
-            PacketType::CdjStatus if mode == CompatibilityMode::OpusLighting => {
-                self.build_lighting_status(data, address).map(|s| DeviceUpdate::Cdj(Arc::new(s)))
-            }
+            PacketType::MixerStatus => MixerStatus::parse(data, address)
+                .ok()
+                .map(|m| DeviceUpdate::Mixer(Arc::new(m))),
+            PacketType::CdjStatus if mode == CompatibilityMode::OpusLighting => self
+                .build_lighting_status(data, address)
+                .map(|s| DeviceUpdate::Cdj(Arc::new(s))),
             PacketType::CdjStatus => match CdjStatus::parse(data, address) {
                 Ok(mut s) => {
                     if mode == CompatibilityMode::OpusDatabase {
@@ -1080,7 +1591,9 @@ impl VirtualCdj {
             },
             PacketType::DeviceRekordboxLightingHelloBytes => {
                 if data.len() >= CdjStatus::MINIMUM_PACKET_SIZE {
-                    CdjStatus::parse(data, address).ok().map(|s| DeviceUpdate::Cdj(Arc::new(s)))
+                    CdjStatus::parse(data, address)
+                        .ok()
+                        .map(|s| DeviceUpdate::Cdj(Arc::new(s)))
                 } else {
                     log::debug!("Received Opus Quad hello bytes packet.");
                     None
@@ -1091,11 +1604,18 @@ impl VirtualCdj {
                 None
             }
             PacketType::LoadTrackAck => {
-                log::info!("Received track load acknowledgment from player {}", data.get(0x21).copied().unwrap_or(0));
+                log::info!(
+                    "Received track load acknowledgment from player {}",
+                    data.get(0x21).copied().unwrap_or(0)
+                );
                 None
             }
             PacketType::MediaResponse => {
                 log::debug!("Received media response from {address}");
+                None
+            }
+            PacketType::DeviceSettingsResponse => {
+                self.record_media_settings(data, address);
                 None
             }
             other => {
@@ -1110,7 +1630,10 @@ impl VirtualCdj {
     /// Interpret an Opus Quad status packet received in rekordbox lighting mode.
     fn build_lighting_status(&self, data: &[u8], address: Ipv4Addr) -> Option<CdjStatus> {
         if data.len() < CdjStatus::MINIMUM_PACKET_SIZE {
-            log::warn!("Ignoring too-short CDJ status packet with length {}.", data.len());
+            log::warn!(
+                "Ignoring too-short CDJ status packet with length {}.",
+                data.len()
+            );
             return None;
         }
         let mut bytes = data.to_vec();
@@ -1150,10 +1673,17 @@ impl VirtualCdj {
             let (source, id) = if player == 0 {
                 (0, status.rekordbox_id)
             } else {
-                (opus.matched_slots.get(&deck).copied().unwrap_or(player), opus.matched_ids.get(&player).copied().unwrap_or(0))
+                (
+                    opus.matched_slots.get(&deck).copied().unwrap_or(player),
+                    opus.matched_ids.get(&player).copied().unwrap_or(0),
+                )
             };
             // Report whether there is an archive that could describe the track.
-            let present = if source != 0 { self.archives.has_archive(source) } else { !self.archives.attached().is_empty() };
+            let present = if source != 0 {
+                self.archives.has_archive(source)
+            } else {
+                !self.archives.attached().is_empty()
+            };
             status.apply_opus_translation(source, id, present);
         }
         drop(opus);
@@ -1165,11 +1695,16 @@ impl VirtualCdj {
 
     /// Ask the Opus Quad to send the phrase analysis of its loaded tracks.
     fn request_pssi(&self) {
-        let Some(device) = self.device_finder.current_devices().into_iter().next() else { return };
+        let Some(device) = self.device_finder.current_devices().into_iter().next() else {
+            return;
+        };
         let port = self.device_finder.config().ports.update;
         let rt = self.runtime.read();
         if let Some(rt) = rt.as_ref() {
-            if let Err(e) = rt.socket.send_to(&pssi_request_packet(), SocketAddrV4::new(device.address, port)) {
+            if let Err(e) = rt.socket.send_to(
+                &pssi_request_packet(),
+                SocketAddrV4::new(device.address, port),
+            ) {
                 log::warn!("Cannot send PSSI request: {e}");
             }
         }
@@ -1190,16 +1725,7 @@ impl VirtualCdj {
         let complete = {
             let mut opus = self.opus.lock();
             let tracker = opus.trackers.entry(player).or_default();
-            tracker.extend_from_slice(&data[0x34..]);
-            if number == total {
-                let mut pssi = std::mem::take(tracker);
-                while pssi.last() == Some(&0) {
-                    pssi.pop();
-                }
-                Some(pssi)
-            } else {
-                None
-            }
+            add_pssi_fragment(tracker, number, total, &data[0x34..])
         };
         let Some(pssi) = complete else { return };
         match self.archives.match_pssi(&pssi, id_from_opus) {
@@ -1214,9 +1740,13 @@ impl VirtualCdj {
     }
 
     pub fn process_update(&self, update: DeviceUpdate) {
-        self.updates.write().insert(DeviceReference::for_update(&update), update.clone());
+        self.updates
+            .write()
+            .insert(DeviceReference::for_update(&update), update.clone());
         if let DeviceUpdate::Cdj(s) = &update {
-            self.largest_sync_counter.fetch_max(s.sync_number(), Ordering::SeqCst);
+            self.largest_sync_counter
+                .fetch_max(s.sync_number(), Ordering::SeqCst);
+            self.ask_media_settings(s);
         }
         if update.is_tempo_master() {
             match update.device_master_is_being_yielded_to() {
@@ -1224,11 +1754,20 @@ impl VirtualCdj {
                     if self.master.load(Ordering::SeqCst) {
                         let next = self.next_master.load(Ordering::SeqCst);
                         if next == update.device_number() {
-                            self.sync_counter.store(self.largest_sync_counter.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+                            self.sync_counter.store(
+                                next_sync_counter(self.largest_sync_counter.load(Ordering::SeqCst)),
+                                Ordering::SeqCst,
+                            );
                         } else if next == 0xff {
-                            log::warn!("Saw master asserted by player {} when we were not yielding it.", update.device_number());
+                            log::warn!(
+                                "Saw master asserted by player {} when we were not yielding it.",
+                                update.device_number()
+                            );
                         } else {
-                            log::warn!("Expected to yield master to {next} but saw master asserted by {}", update.device_number());
+                            log::warn!(
+                                "Expected to yield master to {next} but saw master asserted by {}",
+                                update.device_number()
+                            );
                         }
                     }
                     self.master.store(false, Ordering::SeqCst);
@@ -1258,7 +1797,9 @@ impl VirtualCdj {
         } else {
             let old = self.tempo_master.read().clone();
             if let Some(old) = old {
-                if old.address() == update.address() && old.device_number() == update.device_number() {
+                if old.address() == update.address()
+                    && old.device_number() == update.device_number()
+                {
                     self.set_tempo_master(None);
                 }
             }
@@ -1276,13 +1817,29 @@ impl VirtualCdj {
         }
     }
 
+    /// Drop what we know of a device that has left the network, so its last status
+    /// (and its claim to be tempo master) does not outlive it.
+    fn forget_device(&self, address: Ipv4Addr, number: u8) {
+        self.updates
+            .write()
+            .retain(|k, _| !(k.address == address && k.number == number));
+        let was_master = self
+            .tempo_master()
+            .is_some_and(|m| m.address() == address && m.device_number() == number);
+        if was_master {
+            self.set_tempo_master(None);
+        }
+    }
+
     fn set_tempo_master(&self, new_master: Option<DeviceUpdate>) {
         let changed = {
             let mut guard = self.tempo_master.write();
             let changed = match (&*guard, &new_master) {
                 (None, None) => false,
                 (Some(_), None) | (None, Some(_)) => true,
-                (Some(o), Some(n)) => o.address() != n.address() || o.device_number() != n.device_number(),
+                (Some(o), Some(n)) => {
+                    o.address() != n.address() || o.device_number() != n.device_number()
+                }
             };
             *guard = new_master.clone();
             changed
@@ -1318,25 +1875,105 @@ impl VirtualCdj {
     pub fn latest_status(&self) -> Vec<DeviceUpdate> {
         let now = crate::clock::monotonic_nanos();
         let max_age = crate::device_finder::MAXIMUM_AGE_MS * 1_000_000;
-        let mut result: Vec<DeviceUpdate> =
-            self.updates.read().values().filter(|u| now.saturating_sub(u.timestamp()) <= max_age).cloned().collect();
+        let mut result: Vec<DeviceUpdate> = self
+            .updates
+            .read()
+            .values()
+            .filter(|u| now.saturating_sub(u.timestamp()) <= max_age)
+            .cloned()
+            .collect();
         result.sort_by_key(|u| u.device_number());
         result
     }
 
-    /// The latest status from a device number.
+    /// The latest status from a device number (the newest, should the number have
+    /// moved to another address).
     pub fn latest_status_for_number(&self, number: u8) -> Option<DeviceUpdate> {
-        self.updates.read().values().find(|u| u.device_number() == number).cloned()
+        self.updates
+            .read()
+            .values()
+            .filter(|u| u.device_number() == number)
+            .max_by_key(|u| u.timestamp())
+            .cloned()
     }
 
     /// The latest CDJ status from a player number.
     pub fn latest_cdj_status(&self, number: u8) -> Option<Arc<CdjStatus>> {
-        self.latest_status_for_number(number).and_then(|u| u.as_cdj().cloned())
+        self.latest_status_for_number(number)
+            .and_then(|u| u.as_cdj().cloned())
+    }
+
+    /// The WAVEFORM COLOR (Blue, RGB or 3-Band) a player draws its loaded track
+    /// in: the one chosen in the device settings of the media the track came
+    /// from. `None` until that media has told us (or, on an Opus Quad or
+    /// XDJ-AZ, when the track's metadata archive has no `DEVSETTING.DAT`), and
+    /// for tracks that are not on rekordbox media.
+    pub fn media_waveform_style(&self, player: u8) -> Option<WaveformStyle> {
+        let status = self.latest_cdj_status(player)?;
+        let (owner, slot) = media_settings::media_of(&status)?;
+        if self.mode().is_opus() {
+            self.archives.waveform_style(owner)
+        } else {
+            self.media_settings.waveform_style(owner, slot)
+        }
+    }
+
+    /// Ask the media holding a player's track for its device settings, when
+    /// [`MediaSettings::request_due`] says it is time. Players do the same when
+    /// they load a track, and draw its waveforms in the WAVEFORM COLOR it names.
+    fn ask_media_settings(&self, status: &CdjStatus) {
+        if !self.is_running() || self.mode() != CompatibilityMode::Standard {
+            return;
+        }
+        let Some((owner, slot)) = self.media_settings.request_due(status, Instant::now()) else {
+            return;
+        };
+        let Some(announcement) = self.device_finder.latest_announcement_from(owner) else {
+            log::debug!(
+                "Can't ask player {owner} for its media settings: it has not announced itself."
+            );
+            return;
+        };
+        let payload = media_settings::request_payload(self.device_number(), slot);
+        let port = self.device_finder.config().ports.update;
+        match self.assemble_and_send(
+            PacketType::DeviceSettingsRequest,
+            &payload,
+            announcement.address,
+            port,
+        ) {
+            Ok(()) => log::debug!(
+                "Asked device {owner} for the settings of its {} media.",
+                slot.java_name()
+            ),
+            Err(e) => log::debug!("Problem asking device {owner} for its media settings: {e}"),
+        }
+    }
+
+    fn record_media_settings(&self, data: &[u8], address: Ipv4Addr) {
+        let Some(response) = media_settings::parse_response(data) else {
+            log::debug!("Ignoring short device settings response from {address}");
+            return;
+        };
+        let media = self.media_settings.record(response);
+        match response.waveform_style {
+            Some(style) => log::info!(
+                "Device {} media {media:?} uses the {} waveform color.",
+                response.owner,
+                style.label()
+            ),
+            None => log::info!(
+                "Device {} media {media:?} named a waveform color we don't know.",
+                response.owner
+            ),
+        }
     }
 
     /// Players whose addresses are not on our network (they will not hear us).
     pub fn find_unreachable_players(&self) -> Vec<DeviceAnnouncement> {
-        let Some(iface) = self.runtime.read().as_ref().map(|r| r.interface.clone()) else { return vec![] };
+        let Some(iface) = self.runtime.read().as_ref().map(|r| r.interface.clone()) else {
+            return vec![];
+        };
         self.device_finder
             .current_devices()
             .into_iter()
@@ -1346,11 +1983,21 @@ impl VirtualCdj {
 
     // ------------------------------------------------------------------ sending commands
 
-    fn assemble_and_send(&self, kind: PacketType, payload: &[u8], dest: Ipv4Addr, port: u16) -> io::Result<()> {
-        let name = self.keep_alive.lock()[DEVICE_NAME_OFFSET..DEVICE_NAME_OFFSET + DEVICE_NAME_LENGTH].to_vec();
+    fn assemble_and_send(
+        &self,
+        kind: PacketType,
+        payload: &[u8],
+        dest: Ipv4Addr,
+        port: u16,
+    ) -> io::Result<()> {
+        let name = self.keep_alive.lock()
+            [DEVICE_NAME_OFFSET..DEVICE_NAME_OFFSET + DEVICE_NAME_LENGTH]
+            .to_vec();
         let packet = util::build_packet(kind, &name, payload);
         let rt = self.runtime.read();
-        let rt = rt.as_ref().ok_or_else(|| io::Error::other("Virtual CDJ is not running"))?;
+        let rt = rt
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Virtual CDJ is not running"))?;
         rt.socket.send_to(&packet, SocketAddrV4::new(dest, port))?;
         Ok(())
     }
@@ -1364,7 +2011,8 @@ impl VirtualCdj {
     }
 
     fn status_target(&self, number: u8) -> Result<DeviceUpdate, VirtualCdjError> {
-        self.latest_status_for_number(number).ok_or(VirtualCdjError::DeviceNotFound(number))
+        self.latest_status_for_number(number)
+            .ok_or(VirtualCdjError::DeviceNotFound(number))
     }
 
     fn send_sync_control(&self, target: &DeviceUpdate, command: u8) -> Result<(), VirtualCdjError> {
@@ -1373,7 +2021,12 @@ impl VirtualCdj {
         payload[2] = self.device_number();
         payload[8] = self.device_number();
         payload[12] = command;
-        self.assemble_and_send(PacketType::SyncControl, &payload, target.address(), self.device_finder.config().ports.beat)?;
+        self.assemble_and_send(
+            PacketType::SyncControl,
+            &payload,
+            target.address(),
+            self.device_finder.config().ports.beat,
+        )?;
         Ok(())
     }
 
@@ -1390,7 +2043,11 @@ impl VirtualCdj {
     }
 
     /// Broadcast a fader start/stop command.
-    pub fn send_fader_start_command(&self, start: &BTreeSet<u8>, stop: &BTreeSet<u8>) -> Result<(), VirtualCdjError> {
+    pub fn send_fader_start_command(
+        &self,
+        start: &BTreeSet<u8>,
+        stop: &BTreeSet<u8>,
+    ) -> Result<(), VirtualCdjError> {
         self.ensure_running()?;
         let mut payload = FADER_START_PAYLOAD;
         payload[2] = self.device_number();
@@ -1402,8 +2059,15 @@ impl VirtualCdj {
                 payload[i as usize + 4] = 1;
             }
         }
-        let dest = self.broadcast_address().ok_or(VirtualCdjError::NotRunning)?;
-        self.assemble_and_send(PacketType::FaderStartCommand, &payload, dest, self.device_finder.config().ports.beat)?;
+        let dest = self
+            .broadcast_address()
+            .ok_or(VirtualCdjError::NotRunning)?;
+        self.assemble_and_send(
+            PacketType::FaderStartCommand,
+            &payload,
+            dest,
+            self.device_finder.config().ports.beat,
+        )?;
         Ok(())
     }
 
@@ -1417,13 +2081,23 @@ impl VirtualCdj {
                 payload[i as usize + 4] = 1;
             }
         }
-        let dest = self.broadcast_address().ok_or(VirtualCdjError::NotRunning)?;
-        self.assemble_and_send(PacketType::ChannelsOnAir, &payload, dest, self.device_finder.config().ports.beat)?;
+        let dest = self
+            .broadcast_address()
+            .ok_or(VirtualCdjError::NotRunning)?;
+        self.assemble_and_send(
+            PacketType::ChannelsOnAir,
+            &payload,
+            dest,
+            self.device_finder.config().ports.beat,
+        )?;
         Ok(())
     }
 
     /// Broadcast which channels are on the air (six-channel form used by CDJ-3000s).
-    pub fn send_on_air_extended_command(&self, on_air: &BTreeSet<u8>) -> Result<(), VirtualCdjError> {
+    pub fn send_on_air_extended_command(
+        &self,
+        on_air: &BTreeSet<u8>,
+    ) -> Result<(), VirtualCdjError> {
         self.ensure_running()?;
         let mut payload = CHANNELS_ON_AIR_EXTENDED_PAYLOAD;
         payload[2] = self.device_number();
@@ -1437,21 +2111,45 @@ impl VirtualCdj {
                 payload[i as usize + 9] = 1;
             }
         }
-        let dest = self.broadcast_address().ok_or(VirtualCdjError::NotRunning)?;
-        self.assemble_and_send(PacketType::ChannelsOnAir, &payload, dest, self.device_finder.config().ports.beat)?;
+        let dest = self
+            .broadcast_address()
+            .ok_or(VirtualCdjError::NotRunning)?;
+        self.assemble_and_send(
+            PacketType::ChannelsOnAir,
+            &payload,
+            dest,
+            self.device_finder.config().ports.beat,
+        )?;
         Ok(())
     }
 
     /// Ask a player what media is in a slot (the answer is logged).
-    pub fn send_media_query(&self, player: u8, slot: TrackSourceSlot) -> Result<(), VirtualCdjError> {
+    pub fn send_media_query(
+        &self,
+        player: u8,
+        slot: TrackSourceSlot,
+    ) -> Result<(), VirtualCdjError> {
         self.ensure_running()?;
-        let announcement = self.device_finder.latest_announcement_from(player).ok_or(VirtualCdjError::DeviceNotFound(player))?;
+        let announcement = self
+            .device_finder
+            .latest_announcement_from(player)
+            .ok_or(VirtualCdjError::DeviceNotFound(player))?;
         let mut payload = MEDIA_QUERY_PAYLOAD;
         payload[2] = self.device_number();
-        payload[5..9].copy_from_slice(&self.local_address().unwrap_or(Ipv4Addr::UNSPECIFIED).octets());
+        payload[5..9].copy_from_slice(
+            &self
+                .local_address()
+                .unwrap_or(Ipv4Addr::UNSPECIFIED)
+                .octets(),
+        );
         payload[12] = player;
         payload[16] = slot.protocol_value();
-        self.assemble_and_send(PacketType::MediaQuery, &payload, announcement.address, self.device_finder.config().ports.update)?;
+        self.assemble_and_send(
+            PacketType::MediaQuery,
+            &payload,
+            announcement.address,
+            self.device_finder.config().ports.update,
+        )?;
         Ok(())
     }
 
@@ -1478,25 +2176,47 @@ impl VirtualCdj {
             payload[0x01] = 1;
             payload[0x2c] = 0x32;
             let devices = self.device_finder.current_devices();
-            if let Some(n) = devices.iter().map(|d| d.number).find(|n| (0x11..0x20).contains(n)) {
+            if let Some(n) = devices
+                .iter()
+                .map(|d| d.number)
+                .find(|n| (0x11..0x20).contains(n))
+            {
                 payload[0x02] = n;
                 payload[0x05] = n;
-            } else if let Some(n) = devices.iter().map(|d| d.number).find(|n| (0x29..0x30).contains(n)) {
+            } else if let Some(n) = devices
+                .iter()
+                .map(|d| d.number)
+                .find(|n| (0x29..0x30).contains(n))
+            {
                 payload[0x02] = n;
                 payload[0x05] = n;
             }
         }
         util::number_to_bytes(u64::from(rekordbox_id), &mut payload, 0x0d, 4);
-        self.assemble_and_send(PacketType::LoadTrackCommand, &payload, target.address(), self.device_finder.config().ports.update)?;
+        self.assemble_and_send(
+            PacketType::LoadTrackCommand,
+            &payload,
+            target.address(),
+            self.device_finder.config().ports.update,
+        )?;
         Ok(())
     }
 
     /// Send a set of "My Settings" to a player.
-    pub fn send_load_settings_command(&self, target_player: u8, settings: &PlayerSettings) -> Result<(), VirtualCdjError> {
+    pub fn send_load_settings_command(
+        &self,
+        target_player: u8,
+        settings: &PlayerSettings,
+    ) -> Result<(), VirtualCdjError> {
         self.ensure_running()?;
         let target = self.status_target(target_player)?;
         let payload = settings.build_payload(self.device_number(), target.device_number());
-        self.assemble_and_send(PacketType::LoadSettingsCommand, &payload, target.address(), self.device_finder.config().ports.update)?;
+        self.assemble_and_send(
+            PacketType::LoadSettingsCommand,
+            &payload,
+            target.address(),
+            self.device_finder.config().ports.update,
+        )?;
         Ok(())
     }
 
@@ -1506,7 +2226,9 @@ impl VirtualCdj {
     /// that can become tempo master and receive metadata for CDs and unanalyzed tracks).
     pub fn set_sending_status(&self, send: bool) -> Result<(), VirtualCdjError> {
         if send && self.mode() == CompatibilityMode::OpusLighting {
-            return Err(VirtualCdjError::IllegalState("Cannot send status when in Opus Quad rekordbox lighting mode.".into()));
+            return Err(VirtualCdjError::IllegalState(
+                "Cannot send status when in Opus Quad rekordbox lighting mode.".into(),
+            ));
         }
         if self.is_sending_status() == send {
             return Ok(());
@@ -1521,23 +2243,30 @@ impl VirtualCdj {
             }
             self.beat_finder.start()?;
             let still = Arc::new(AtomicBool::new(true));
-            *self.sending_status.lock() = Some(still.clone());
-            let w = self.me.clone();
-            thread::Builder::new().name("beat-link VirtualCdj status sender".into()).spawn(move || {
-                while still.load(Ordering::SeqCst) {
-                    let Some(v) = w.upgrade() else { break };
-                    v.send_status();
-                    let interval = v.settings.lock().status_interval_ms;
-                    drop(v);
-                    thread::sleep(Duration::from_millis(interval));
+            {
+                // Check and set together, so racing calls cannot start two senders.
+                let mut status = self.sending_status.lock();
+                if status.is_some() {
+                    return Ok(());
                 }
-            })?;
+                *status = Some(still.clone());
+            }
+            let w = self.me.clone();
+            thread::Builder::new()
+                .name("beat-link VirtualCdj status sender".into())
+                .spawn(move || {
+                    while still.load(Ordering::SeqCst) {
+                        let Some(v) = w.upgrade() else { break };
+                        v.send_status();
+                        let interval = v.settings.lock().status_interval_ms;
+                        drop(v);
+                        thread::sleep(Duration::from_millis(interval));
+                    }
+                })?;
             if self.is_synced() {
                 self.following_master.store(true, Ordering::SeqCst);
             }
-            if self.is_playing() {
-                *self.beat_sender.lock() = Some(BeatSender::start(self.me.clone()));
-            }
+            self.start_beat_sender_if_needed();
         } else {
             self.following_master.store(false, Ordering::SeqCst);
             if let Some(flag) = self.sending_status.lock().take() {
@@ -1554,6 +2283,18 @@ impl VirtualCdj {
         self.sending_status.lock().is_some()
     }
 
+    /// Start the beat sender if we are playing and sending status and it is not
+    /// already running. Deciding under the sender lock means racing calls to
+    /// [`Self::set_playing`] and [`Self::set_sending_status`] cannot start two, or
+    /// leave one running after playback or status stopped. Nothing is delivered to
+    /// listeners while the lock is held.
+    fn start_beat_sender_if_needed(&self) {
+        let mut sender = self.beat_sender.lock();
+        if sender.is_none() && self.is_playing() && self.is_sending_status() {
+            *sender = Some(BeatSender::start(self.me.clone()));
+        }
+    }
+
     fn notify_beat_sender(&self) {
         if let Some(s) = self.beat_sender.lock().as_ref() {
             s.timeline_changed();
@@ -1568,9 +2309,7 @@ impl VirtualCdj {
         if playing {
             let beat = self.where_stopped.lock().beat();
             self.metronome.jump_to_beat(beat);
-            if self.is_sending_status() {
-                *self.beat_sender.lock() = Some(BeatSender::start(self.me.clone()));
-            }
+            self.start_beat_sender_if_needed();
         } else {
             if let Some(s) = self.beat_sender.lock().take() {
                 s.shut_down();
@@ -1597,7 +2336,11 @@ impl VirtualCdj {
         if ms != 0.0 {
             self.metronome.adjust_start(-ms);
             if self.metronome.snapshot().beat() < 1 {
-                self.metronome.adjust_start(metronome::beats_to_milliseconds(f64::from(self.metronome.beats_per_bar()), self.metronome.tempo()));
+                self.metronome
+                    .adjust_start(metronome::beats_to_milliseconds(
+                        f64::from(self.metronome.beats_per_bar()),
+                        self.metronome.tempo(),
+                    ));
             }
             self.notify_beat_sender();
         }
@@ -1606,15 +2349,23 @@ impl VirtualCdj {
     /// Request the tempo master role from the current master (or just take it if none).
     pub fn become_tempo_master(&self) -> Result<(), VirtualCdjError> {
         if !self.is_sending_status() {
-            return Err(VirtualCdjError::IllegalState("Must be sending status updates to become the tempo master.".into()));
+            return Err(VirtualCdjError::IllegalState(
+                "Must be sending status updates to become the tempo master.".into(),
+            ));
         }
         match self.tempo_master() {
             Some(current) => {
                 let mut payload = MASTER_HANDOFF_REQUEST_PAYLOAD;
                 payload[2] = self.device_number();
                 payload[8] = self.device_number();
-                self.requesting_master_role_from.store(current.device_number(), Ordering::SeqCst);
-                self.assemble_and_send(PacketType::MasterHandoffRequest, &payload, current.address(), self.device_finder.config().ports.beat)?;
+                self.requesting_master_role_from
+                    .store(current.device_number(), Ordering::SeqCst);
+                self.assemble_and_send(
+                    PacketType::MasterHandoffRequest,
+                    &payload,
+                    current.address(),
+                    self.device_finder.config().ports.beat,
+                )?;
             }
             None => {
                 if !self.master.load(Ordering::SeqCst) {
@@ -1665,10 +2416,14 @@ impl VirtualCdj {
                         self.requesting_master_role_from.store(0, Ordering::SeqCst);
                         self.master_yielded_from.store(device, Ordering::SeqCst);
                     } else {
-                        log::warn!("Ignoring unexpected master yield response from player {device}.");
+                        log::warn!(
+                            "Ignoring unexpected master yield response from player {device}."
+                        );
                     }
                 } else if !yielded {
-                    log::warn!("Ignoring master yield response with unexpected non-yielding value.");
+                    log::warn!(
+                        "Ignoring master yield response with unexpected non-yielding value."
+                    );
                 }
             }
         }
@@ -1677,7 +2432,8 @@ impl VirtualCdj {
     /// Turn our sync mode on or off.
     pub fn set_synced(&self, sync: bool) {
         if self.synced.load(Ordering::SeqCst) != sync {
-            self.following_master.store(sync && self.is_sending_status(), Ordering::SeqCst);
+            self.following_master
+                .store(sync && self.is_sending_status(), Ordering::SeqCst);
             if !self.is_tempo_master() && self.tempo_master().is_some() {
                 let t = self.master_tempo();
                 if t > 0.0 {
@@ -1720,7 +2476,13 @@ impl VirtualCdj {
     /// Jump our virtual playback to a beat.
     pub fn jump_to_beat(&self, beat: i64) {
         const MAX_BEAT: i64 = 65536;
-        let beat = if beat < 1 { 1 } else if beat <= MAX_BEAT { beat } else { ((beat - 1) % MAX_BEAT) + 1 };
+        let beat = if beat < 1 {
+            1
+        } else if beat <= MAX_BEAT {
+            beat
+        } else {
+            ((beat - 1) % MAX_BEAT) + 1
+        };
         if self.is_playing() {
             self.metronome.jump_to_beat(beat);
         } else {
@@ -1742,12 +2504,27 @@ impl VirtualCdj {
         let beats_left = 5 - i64::from(snapshot.beat_within_bar());
         let next_bar = (snapshot.beat_interval() * beats_left as f64) as u64;
         util::number_to_bytes(next_bar, &mut payload, 0x0d, 4);
-        util::number_to_bytes(next_bar + snapshot.bar_interval() as u64, &mut payload, 0x15, 4);
-        util::number_to_bytes((snapshot.tempo() * 100.0).round() as u64, &mut payload, 0x3b, 2);
+        util::number_to_bytes(
+            next_bar + snapshot.bar_interval() as u64,
+            &mut payload,
+            0x15,
+            4,
+        );
+        util::number_to_bytes(
+            (snapshot.tempo() * 100.0).round() as u64,
+            &mut payload,
+            0x3b,
+            2,
+        );
         payload[0x3d] = snapshot.beat_within_bar() as u8;
         payload[0x40] = n;
         if let Some(dest) = self.broadcast_address() {
-            if let Err(e) = self.assemble_and_send(PacketType::Beat, &payload, dest, self.device_finder.config().ports.beat) {
+            if let Err(e) = self.assemble_and_send(
+                PacketType::Beat,
+                &payload,
+                dest,
+                self.device_finder.config().ports.beat,
+            ) {
                 log::error!("VirtualCdj failed to send beat packet: {e}");
             }
         }
@@ -1785,7 +2562,12 @@ impl VirtualCdj {
         payload[0x08] = u8::from(playing);
         payload[0x09] = n;
         payload[0x5c] = if playing { 3 } else { 5 };
-        util::number_to_bytes(u64::from(self.sync_counter.load(Ordering::SeqCst)), &mut payload, 0x65, 4);
+        util::number_to_bytes(
+            u64::from(self.sync_counter.load(Ordering::SeqCst)),
+            &mut payload,
+            0x65,
+            4,
+        );
         payload[0x6a] = 0x84
             + if playing { 0x40 } else { 0 }
             + if master { 0x20 } else { 0 }
@@ -1798,20 +2580,30 @@ impl VirtualCdj {
         payload[0x80] = self.next_master.load(Ordering::SeqCst);
         util::number_to_bytes(state.beat().max(0) as u64, &mut payload, 0x81, 4);
         payload[0x87] = state.beat_within_bar() as u8;
-        util::number_to_bytes(u64::from(self.packet_counter.fetch_add(1, Ordering::SeqCst) + 1), &mut payload, 0xa9, 4);
+        util::number_to_bytes(
+            u64::from(self.packet_counter.fetch_add(1, Ordering::SeqCst) + 1),
+            &mut payload,
+            0xa9,
+            4,
+        );
         payload
     }
 
     fn send_status(&self) {
         let state = self.avoid_beat_packet();
         let payload = self.build_status_payload(&state);
-        let name = self.keep_alive.lock()[DEVICE_NAME_OFFSET..DEVICE_NAME_OFFSET + DEVICE_NAME_LENGTH].to_vec();
+        let name = self.keep_alive.lock()
+            [DEVICE_NAME_OFFSET..DEVICE_NAME_OFFSET + DEVICE_NAME_LENGTH]
+            .to_vec();
         let packet = util::build_packet(PacketType::CdjStatus, &name, &payload);
         let port = self.device_finder.config().ports.update;
         let rt = self.runtime.read();
         let Some(rt) = rt.as_ref() else { return };
         for device in self.device_finder.current_devices() {
-            if let Err(e) = rt.socket.send_to(&packet, SocketAddrV4::new(device.address, port)) {
+            if let Err(e) = rt
+                .socket
+                .send_to(&packet, SocketAddrV4::new(device.address, port))
+            {
                 log::warn!("Unable to send status packet to {device:?}: {e}");
             }
         }
@@ -1840,21 +2632,348 @@ mod tests {
     #[test]
     fn status_payload_is_well_formed() {
         assert_eq!(0x1f + STATUS_PAYLOAD.len(), 0x11c);
-        assert_eq!(util::bytes_to_number(&STATUS_PAYLOAD, 3, 2) as usize, 0x11c - 0x24);
+        assert_eq!(
+            util::bytes_to_number(&STATUS_PAYLOAD, 3, 2) as usize,
+            0x11c - 0x24
+        );
     }
 
     #[test]
     fn announcement_packets_have_name_at_0x0c() {
-        let p = announcement_packet(PacketType::DeviceHello, "beat-link", &[0x01, 0x04, 0x00, 0x26, 0x01, 0x40]);
+        let p = announcement_packet(
+            PacketType::DeviceHello,
+            "beat-link",
+            &[0x01, 0x04, 0x00, 0x26, 0x01, 0x40],
+        );
         assert_eq!(p.len(), 0x26);
         assert_eq!(util::read_name(&p, 0x0c, 20), "beat-link");
-        assert_eq!(util::validate_header(&p, util::ANNOUNCEMENT_PORT), Some(PacketType::DeviceHello));
+        assert_eq!(
+            util::validate_header(&p, util::ANNOUNCEMENT_PORT),
+            Some(PacketType::DeviceHello)
+        );
     }
 
     #[test]
     fn keep_alive_template_layout() {
         assert_eq!(KEEP_ALIVE_TEMPLATE.len(), 0x36);
-        assert_eq!(util::read_name(&KEEP_ALIVE_TEMPLATE, DEVICE_NAME_OFFSET, DEVICE_NAME_LENGTH), "beat-link");
-        assert_eq!(util::validate_header(&KEEP_ALIVE_TEMPLATE, util::ANNOUNCEMENT_PORT), Some(PacketType::DeviceKeepAlive));
+        assert_eq!(
+            util::read_name(&KEEP_ALIVE_TEMPLATE, DEVICE_NAME_OFFSET, DEVICE_NAME_LENGTH),
+            "beat-link"
+        );
+        assert_eq!(
+            util::validate_header(&KEEP_ALIVE_TEMPLATE, util::ANNOUNCEMENT_PORT),
+            Some(PacketType::DeviceKeepAlive)
+        );
+    }
+
+    // ------------------------------------------------------------------ player numbers on loopback
+    //
+    // These join a network on 127.0.0.1 using private ports. The other players are
+    // handed straight to the device finder, and their claim packets straight to the
+    // virtual CDJ, so they run on any platform.
+
+    use crate::network::{NetworkConfig, Ports};
+
+    fn wait_for(timeout: Duration, f: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if f() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn loopback_cdj(
+        base_port: u16,
+        settings: VirtualCdjSettings,
+    ) -> (Arc<DeviceFinder>, Arc<VirtualCdj>) {
+        let config = NetworkConfig {
+            ports: Ports {
+                announcement: base_port,
+                beat: base_port + 1,
+                update: base_port + 2,
+            },
+            bind_address: Ipv4Addr::LOCALHOST,
+            forced_interface: Some(InterfaceAddress {
+                interface_name: "lo".into(),
+                address: Ipv4Addr::LOCALHOST,
+                prefix_length: 8,
+                broadcast: Ipv4Addr::LOCALHOST,
+                hardware_address: Some([2, 0, 0, 0, 0, 1]),
+                index: None,
+            }),
+        };
+        let finder = DeviceFinder::new(config);
+        let vcdj = VirtualCdj::new(finder.clone(), BeatFinder::new(finder.clone()));
+        vcdj.configure(VirtualCdjSettings {
+            device_name: "test".into(),
+            use_standard_player_number: true,
+            send_status: true,
+            claim_interval: Duration::from_millis(5),
+            self_assignment_watch_period: Duration::ZERO,
+            standard_number_wait: Duration::from_millis(200),
+            device_wait: Duration::from_secs(2),
+            ..settings
+        });
+        (finder, vcdj)
+    }
+
+    fn player_address(number: u8) -> Ipv4Addr {
+        Ipv4Addr::new(127, 0, 0, 10 + number)
+    }
+
+    /// A player that announced itself `age_ms` ago.
+    fn player(number: u8, age_ms: u64) -> DeviceAnnouncement {
+        DeviceAnnouncement {
+            address: player_address(number),
+            timestamp: crate::clock::current_time_millis() - age_ms,
+            name: "CDJ-2000NXS2".into(),
+            number,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// A player finishing its claim on `number` (stage 3), as when a mixer assigns it.
+    fn claim(number: u8) -> SpecialAnnouncement {
+        let mut data = announcement_packet(
+            PacketType::DeviceNumberStage3,
+            "CDJ-3000",
+            &[0x01, 0x03, 0x00, 0x26, 0x0d, 0x00],
+        );
+        data[0x24] = number;
+        SpecialAnnouncement {
+            kind: PacketType::DeviceNumberStage3,
+            data,
+            address: player_address(number),
+        }
+    }
+
+    #[test]
+    fn learns_the_waveform_color_of_a_deck_media() {
+        let (finder, vcdj) = loopback_cdj(48100, VirtualCdjSettings::default());
+        let status = crate::packets::CdjStatusBuilder {
+            device_number: 2,
+            track_source_player: 17,
+            track_source_slot: TrackSourceSlot::Collection,
+            track_type: TrackType::Rekordbox,
+            rekordbox_id: 7,
+            ..Default::default()
+        }
+        .build();
+        vcdj.process_update(DeviceUpdate::Cdj(Arc::new(status)));
+        assert_eq!(
+            vcdj.media_waveform_style(2),
+            None,
+            "the media has not answered yet"
+        );
+        // rbxport's answer for a 3Band stick, as a CDJ-3000 received it from device 17.
+        let response = "5173707431576d4a4f4c4772656b6f7264626f7800000000000000000000000101110024110400001234567800000001010104010101000002000000000000000000000000000000";
+        let bytes: Vec<u8> = (0..response.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&response[i..i + 2], 16).unwrap())
+            .collect();
+        assert!(vcdj.build_update(&bytes, player_address(17)).is_none());
+        assert_eq!(vcdj.media_waveform_style(2), Some(WaveformStyle::ThreeBand));
+        assert_eq!(
+            vcdj.media_waveform_style(3),
+            None,
+            "no status from player 3"
+        );
+        finder.stop();
+    }
+
+    #[test]
+    fn takes_the_highest_free_player_number_and_sends_status() {
+        let (finder, vcdj) = loopback_cdj(48110, VirtualCdjSettings::default());
+        finder.process_announcement(player(1, 0));
+        finder.process_announcement(player(2, 0));
+        vcdj.start().expect("start");
+        assert_eq!(vcdj.device_number(), 4);
+        assert!(vcdj.is_sending_status());
+        vcdj.stop();
+        finder.stop();
+    }
+
+    #[test]
+    fn gives_a_player_number_to_a_real_player_that_claims_it() {
+        let (finder, vcdj) = loopback_cdj(48120, VirtualCdjSettings::default());
+        finder.process_announcement(player(1, 0));
+        finder.process_announcement(player(2, 0));
+        vcdj.start().expect("start");
+        assert_eq!(vcdj.device_number(), 4);
+
+        vcdj.handle_special_announcement(&claim(4));
+        assert!(vcdj.is_changing_number());
+        assert!(!vcdj.is_sending_status());
+        assert!(wait_for(Duration::from_secs(5), || !vcdj.is_changing_number()));
+        assert!(vcdj.is_running());
+        assert_eq!(
+            vcdj.device_number(),
+            3,
+            "4 is held back for the player that claimed it"
+        );
+        assert!(vcdj.is_sending_status());
+        vcdj.stop();
+        finder.stop();
+    }
+
+    #[test]
+    fn defends_a_number_it_was_told_to_use() {
+        let settings = VirtualCdjSettings {
+            device_number: 3,
+            ..Default::default()
+        };
+        let (finder, vcdj) = loopback_cdj(48130, settings);
+        finder.process_announcement(player(1, 0));
+        vcdj.start().expect("start");
+        assert_eq!(vcdj.device_number(), 3);
+
+        vcdj.handle_special_announcement(&claim(3));
+        assert!(!vcdj.is_changing_number());
+        assert_eq!(vcdj.device_number(), 3);
+        assert!(vcdj.is_sending_status());
+        vcdj.stop();
+        finder.stop();
+    }
+
+    #[test]
+    fn waits_above_six_then_moves_into_a_freed_player_number() {
+        let (finder, vcdj) = loopback_cdj(48140, VirtualCdjSettings::default());
+        // Player 2's last announcement is old, so it drops off the network in about 1.5 s.
+        for number in 1..=4 {
+            let age = if number == 2 {
+                crate::device_finder::MAXIMUM_AGE_MS - 1500
+            } else {
+                0
+            };
+            finder.process_announcement(player(number, age));
+        }
+        vcdj.start().expect("start");
+        assert_eq!(vcdj.device_number(), 7, "never 5 or 6");
+        assert!(!vcdj.is_sending_status());
+
+        assert!(
+            wait_for(Duration::from_secs(6), || vcdj.device_number() == 2
+                && vcdj.is_sending_status()),
+            "still device {}",
+            vcdj.device_number()
+        );
+        vcdj.stop();
+        finder.stop();
+    }
+
+    #[test]
+    fn a_device_that_leaves_takes_its_status_and_master_role_with_it() {
+        let (finder, vcdj) = loopback_cdj(48190, VirtualCdjSettings::default());
+        let status = crate::packets::CdjStatusBuilder {
+            device_number: 1,
+            master: true,
+            ..Default::default()
+        }
+        .build();
+        let address = status.address();
+        vcdj.process_update(DeviceUpdate::Cdj(Arc::new(status)));
+        assert!(vcdj.tempo_master().is_some());
+        assert!(vcdj.latest_status_for_number(1).is_some());
+
+        vcdj.forget_device(address, 2);
+        assert!(vcdj.tempo_master().is_some(), "another device's loss changes nothing");
+
+        vcdj.forget_device(address, 1);
+        assert!(vcdj.tempo_master().is_none());
+        assert!(vcdj.latest_status_for_number(1).is_none());
+        finder.stop();
+    }
+
+    #[test]
+    fn stale_state_from_a_late_update_does_not_survive_a_restart() {
+        let (finder, vcdj) = loopback_cdj(48150, VirtualCdjSettings::default());
+        finder.process_announcement(player(1, 0));
+        vcdj.start().expect("start");
+        let socket = vcdj
+            .runtime
+            .read()
+            .as_ref()
+            .expect("runtime")
+            .socket
+            .clone();
+        assert!(vcdj.owns_socket(&socket));
+        vcdj.stop();
+        assert!(
+            !vcdj.owns_socket(&socket),
+            "late packets on the old socket are dropped"
+        );
+        // An update the receiver was already handling as we stopped.
+        let status = crate::packets::CdjStatusBuilder {
+            device_number: 1,
+            master: true,
+            ..Default::default()
+        }
+        .build();
+        vcdj.process_update(DeviceUpdate::Cdj(Arc::new(status)));
+        assert!(vcdj.tempo_master().is_some());
+        vcdj.start().expect("restart");
+        assert!(
+            vcdj.tempo_master().is_none(),
+            "stale tempo master survived the restart"
+        );
+        assert!(
+            vcdj.latest_status_for_number(1).is_none(),
+            "stale status survived the restart"
+        );
+        vcdj.stop();
+        finder.stop();
+    }
+
+    #[test]
+    fn watch_period_survives_the_clock_stepping_backwards() {
+        assert_eq!(remaining_watch_ms(1_000, 1_000, 500), 500);
+        assert_eq!(remaining_watch_ms(1_200, 1_000, 500), 300);
+        assert_eq!(remaining_watch_ms(1_600, 1_000, 500), 0);
+        // The first device was seen "in the future" after the clock stepped back.
+        assert_eq!(remaining_watch_ms(1_000, 3_600_000, 500), 500);
+    }
+
+    #[test]
+    fn sync_counter_wraps_instead_of_overflowing() {
+        assert_eq!(next_sync_counter(41), 42);
+        assert_eq!(next_sync_counter(u32::MAX), 0);
+    }
+
+    #[test]
+    fn pssi_reassembly_restarts_on_fragment_zero() {
+        let mut tracker = Vec::new();
+        // A transfer whose final fragment was lost.
+        assert_eq!(add_pssi_fragment(&mut tracker, 0, 2, &[1, 2]), None);
+        assert_eq!(add_pssi_fragment(&mut tracker, 1, 2, &[3, 4]), None);
+        // The next one starts afresh, so the leftovers do not corrupt it.
+        assert_eq!(add_pssi_fragment(&mut tracker, 0, 1, &[5, 6]), None);
+        assert_eq!(
+            add_pssi_fragment(&mut tracker, 1, 1, &[7, 0, 0]),
+            Some(vec![5, 6, 7])
+        );
+        assert!(tracker.is_empty());
+        assert_eq!(add_pssi_fragment(&mut tracker, 0, 0, &[9]), Some(vec![9]));
+        // A transfer whose start was lost is ignored rather than returned short.
+        let mut tracker = Vec::new();
+        assert_eq!(add_pssi_fragment(&mut tracker, 1, 2, &[3, 4]), None);
+        assert_eq!(add_pssi_fragment(&mut tracker, 2, 2, &[5]), None);
+        assert!(tracker.is_empty());
+        // Fragments that never end are dropped once they pass the cap.
+        assert_eq!(add_pssi_fragment(&mut tracker, 0, 200, &[1; 2048]), None);
+        for n in 1..200 {
+            assert_eq!(add_pssi_fragment(&mut tracker, n, 200, &[1; 2048]), None);
+        }
+        assert!(tracker.len() <= 64 * 1024);
+    }
+
+    #[test]
+    fn dropping_a_beat_sender_stops_its_thread() {
+        let sender = BeatSender::start(Weak::new());
+        let running = sender.running.clone();
+        drop(sender);
+        assert!(!running.load(Ordering::SeqCst));
     }
 }

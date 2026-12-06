@@ -74,7 +74,10 @@ impl Carabiner {
             me: me.clone(),
             inner: Mutex::new(Inner {
                 stream: None,
-                state: CarabinerState { latency_ms: 1, ..Default::default() },
+                state: CarabinerState {
+                    latency_ms: 1,
+                    ..Default::default()
+                },
                 beat_probe: None,
                 phase_probe: None,
                 running: None,
@@ -145,41 +148,50 @@ impl Carabiner {
             inner.running = Some(running.clone());
         }
         let w = self.me.clone();
-        thread::Builder::new().name("Carabiner response handler".into()).spawn(move || {
-            let mut reader = reader;
-            let mut buffer = [0u8; 4096];
-            let mut pending = String::new();
-            let mut unexpected = false;
-            while running.load(Ordering::SeqCst) {
-                match reader.read(&mut buffer) {
-                    Ok(0) => {
-                        unexpected = running.load(Ordering::SeqCst);
-                        break;
-                    }
-                    Ok(n) => {
-                        pending.push_str(&String::from_utf8_lossy(&buffer[..n]));
-                        // Only parse up to the last newline; keep any partial message.
-                        if let Some(end) = pending.rfind('\n') {
-                            let complete: String = pending.drain(..=end).collect();
-                            if let Some(c) = w.upgrade() {
-                                c.handle_responses(&complete);
+        thread::Builder::new()
+            .name("Carabiner response handler".into())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut buffer = [0u8; 4096];
+                let mut pending = String::new();
+                let mut unexpected = false;
+                while running.load(Ordering::SeqCst) {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => {
+                            unexpected = running.load(Ordering::SeqCst);
+                            break;
+                        }
+                        Ok(n) => {
+                            pending.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                            // Only parse up to the last newline; keep any partial message.
+                            if let Some(end) = pending.rfind('\n') {
+                                let complete: String = pending.drain(..=end).collect();
+                                if let Some(c) = w.upgrade() {
+                                    c.handle_responses(&complete);
+                                }
                             }
                         }
-                    }
-                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-                    Err(e) => {
-                        log::error!("Problem reading from Carabiner: {e}");
-                        unexpected = running.load(Ordering::SeqCst);
-                        break;
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(e) => {
+                            log::error!("Problem reading from Carabiner: {e}");
+                            unexpected = running.load(Ordering::SeqCst);
+                            break;
+                        }
                     }
                 }
-            }
-            if let Some(c) = w.upgrade() {
-                c.cleanup_connection();
-                c.disconnected.deliver(&unexpected);
-                c.publish();
-            }
-        })?;
+                // A reconnect may already have replaced this connection; tearing
+                // down state then would kill the new one, so only clean up our own.
+                if let Some(c) = w.upgrade() {
+                    if c.cleanup_connection_owned_by(Some(&running)) {
+                        c.disconnected.deliver(&unexpected);
+                        c.publish();
+                    }
+                }
+            })?;
         self.send("version")?;
         self.send("enable-start-stop-sync")?;
         self.send("status")?;
@@ -188,8 +200,19 @@ impl Carabiner {
     }
 
     fn cleanup_connection(&self) {
+        self.cleanup_connection_owned_by(None);
+    }
+
+    /// Tear down the connection. With `owner`, only if that reader still owns it (or
+    /// it was already torn down); returns whether the cleanup happened.
+    fn cleanup_connection_owned_by(&self, owner: Option<&Arc<AtomicBool>>) -> bool {
         let listeners = {
             let mut inner = self.inner.lock();
+            if let (Some(owner), Some(current)) = (owner, inner.running.as_ref()) {
+                if !Arc::ptr_eq(owner, current) {
+                    return false;
+                }
+            }
             inner.stream = None;
             inner.state.connected = false;
             inner.state.sync_mode = SyncMode::Off;
@@ -204,6 +227,7 @@ impl Carabiner {
             self.virtual_cdj.tempo_changed.remove(id);
             self.virtual_cdj.master_beat.remove(id);
         }
+        true
     }
 
     /// Disconnect from Carabiner.
@@ -217,7 +241,9 @@ impl Carabiner {
 
     fn send(&self, message: &str) -> io::Result<()> {
         let mut inner = self.inner.lock();
-        let stream = inner.stream.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Carabiner is not connected"))?;
+        let stream = inner.stream.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "Carabiner is not connected")
+        })?;
         log::debug!("Sending to Carabiner: {message}");
         stream.write_all(format!("{message}\n").as_bytes())
     }
@@ -245,7 +271,9 @@ impl Carabiner {
                     self.inner.lock().state.version = Some(v);
                     self.publish();
                 }
-                "unsupported" => log::error!("Carabiner does not support command {arg:?}; please upgrade Carabiner."),
+                "unsupported" => log::error!(
+                    "Carabiner does not support command {arg:?}; please upgrade Carabiner."
+                ),
                 other => log::error!("Unrecognized message from Carabiner: {other}"),
             }
         }
@@ -280,43 +308,77 @@ impl Carabiner {
     }
 
     fn handle_beat_at_time(&self, info: &Edn) {
-        let Some(beat) = parse_float(info.get("beat")) else { return };
+        let Some(beat) = parse_float(info.get("beat")) else {
+            return;
+        };
         let when = info.get("when").and_then(Edn::as_i64).unwrap_or(0);
         let raw_beat = beat.round() as i64;
         let raw_skew = beat.rem_euclid(1.0);
-        let beat_skew = if raw_skew > 0.5 { raw_skew - 1.0 } else { raw_skew };
+        let beat_skew = if raw_skew > 0.5 {
+            raw_skew - 1.0
+        } else {
+            raw_skew
+        };
         let probe = self.inner.lock().beat_probe;
         let candidate = match probe {
             Some((time, Some(beat_number))) if time == when => {
                 let bar_skew = (i64::from(beat_number) - 1) - raw_beat.rem_euclid(4);
-                let adjustment = if bar_skew <= -2 { bar_skew + 4 } else { bar_skew };
+                let adjustment = if bar_skew <= -2 {
+                    bar_skew + 4
+                } else {
+                    bar_skew
+                };
                 raw_beat + adjustment
             }
             _ => raw_beat,
         };
-        let target = if candidate < 0 { candidate + 4 } else { candidate };
+        let target = if candidate < 0 {
+            candidate + 4
+        } else {
+            candidate
+        };
         if beat_skew.abs() > SKEW_TOLERANCE || target != raw_beat {
-            log::debug!("Jumping Link timeline: raw beat {raw_beat}, target {target}, skew {beat_skew:.5}");
+            log::debug!(
+                "Jumping Link timeline: raw beat {raw_beat}, target {target}, skew {beat_skew:.5}"
+            );
             let _ = self.send(&format!("force-beat-at-time {target} {when} 4.0"));
         }
     }
 
     fn handle_phase_at_time(&self, info: &Edn) {
         let when = info.get("when").and_then(Edn::as_i64).unwrap_or(0);
-        let Some(phase) = parse_float(info.get("phase")) else { return };
+        let Some(phase) = parse_float(info.get("phase")) else {
+            return;
+        };
         let (probe, align_bar) = {
             let inner = self.inner.lock();
             (inner.phase_probe, inner.state.bars)
         };
-        let Some((probe_time, snapshot)) = probe else { return };
+        let Some((probe_time, snapshot)) = probe else {
+            return;
+        };
         if probe_time != when {
-            log::warn!("Ignoring phase-at-time response for time {when} since was expecting {probe_time}");
+            log::warn!(
+                "Ignoring phase-at-time response for time {when} since was expecting {probe_time}"
+            );
             return;
         }
-        let desired = if align_bar { phase / 4.0 } else { phase - phase.trunc() };
-        let actual = if align_bar { snapshot.bar_phase() } else { snapshot.beat_phase() };
+        let desired = if align_bar {
+            phase / 4.0
+        } else {
+            phase - phase.trunc()
+        };
+        let actual = if align_bar {
+            snapshot.bar_phase()
+        } else {
+            snapshot.beat_phase()
+        };
         let delta = find_closest_delta(desired - actual);
-        let interval = if align_bar { snapshot.bar_interval() } else { snapshot.beat_interval() };
+        let interval = if align_bar {
+            snapshot.bar_interval()
+        } else {
+            snapshot.beat_interval()
+        };
         let ms = (delta * interval).trunc();
         if ms.abs() > 0.0 {
             let beat_phase = self.virtual_cdj.playback_position().beat_phase();
@@ -378,7 +440,8 @@ impl Carabiner {
             return Err("Tempo must be between 20.0 and 999.0 BPM".into());
         }
         if (bpm - self.state().link_bpm).abs() > 0.005 {
-            self.send(&format!("bpm {bpm}")).map_err(|e| e.to_string())?;
+            self.send(&format!("bpm {bpm}"))
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -410,7 +473,14 @@ impl Carabiner {
         let beat_id = self.virtual_cdj.master_beat.add(move |beat: &Arc<Beat>| {
             if let Some(c) = w.upgrade() {
                 let bars = c.state().bars;
-                c.beat_at_time((beat.timestamp() / 1000) as i64, if bars { Some(beat.beat_within_bar()) } else { None });
+                c.beat_at_time(
+                    (beat.timestamp() / 1000) as i64,
+                    if bars {
+                        Some(beat.beat_within_bar())
+                    } else {
+                        None
+                    },
+                );
             }
         });
         inner.master_listeners = vec![tempo_id, beat_id];
@@ -459,7 +529,8 @@ impl Carabiner {
             self.virtual_cdj.set_synced(sync);
         }
         let mode = self.state().sync_mode;
-        if matches!(mode, SyncMode::Passive | SyncMode::Full) && !self.virtual_cdj.is_tempo_master() {
+        if matches!(mode, SyncMode::Passive | SyncMode::Full) && !self.virtual_cdj.is_tempo_master()
+        {
             if sync {
                 self.tie_ableton_to_pioneer();
             } else {
@@ -488,7 +559,7 @@ impl Carabiner {
             return Err("Cannot synchronize when the Virtual CDJ isn't running.".into());
         }
         if mode == SyncMode::Full && !self.virtual_cdj.is_sending_status() {
-            return Err("Cannot use full sync mode when the Virtual CDJ isn't sending status packets.".into());
+            return Err("Full sync needs BLT to act as a player, which it does whenever a player number (1–4) is free.".into());
         }
         self.inner.lock().state.sync_mode = mode;
         if matches!(mode, SyncMode::Passive | SyncMode::Full) {
@@ -521,6 +592,28 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn a_stale_reader_leaves_a_newer_connection_alone() {
+        let link = beat_link::ProDjLink::new(NetworkConfig::default());
+        let carabiner = Carabiner::new(link.virtual_cdj.clone(), &link.beat_finder);
+        let old_reader = Arc::new(AtomicBool::new(false));
+        let new_reader = Arc::new(AtomicBool::new(true));
+        {
+            let mut inner = carabiner.inner.lock();
+            inner.state.connected = true;
+            inner.running = Some(new_reader.clone());
+        }
+        assert!(!carabiner.cleanup_connection_owned_by(Some(&old_reader)));
+        assert!(carabiner.is_connected());
+        assert!(new_reader.load(Ordering::SeqCst), "the new reader keeps running");
+
+        assert!(carabiner.cleanup_connection_owned_by(Some(&new_reader)));
+        assert!(!carabiner.is_connected());
+        assert!(!new_reader.load(Ordering::SeqCst));
+        // Once torn down (as disconnect() does), the exiting reader may clean up again.
+        assert!(carabiner.cleanup_connection_owned_by(Some(&old_reader)));
+    }
+
+    #[test]
     fn talks_to_a_fake_carabiner() {
         let link = beat_link::ProDjLink::new(NetworkConfig::default());
         let carabiner = Carabiner::new(link.virtual_cdj.clone(), &link.beat_finder);
@@ -529,7 +622,10 @@ mod tests {
         let (tx, rx) = mpsc::channel::<String>();
         thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            s.write_all(b"version \"1.2.0\"\nstatus { :peers 2 :bpm 121.500000 :start 1 :beat 2.0 }\n").unwrap();
+            s.write_all(
+                b"version \"1.2.0\"\nstatus { :peers 2 :bpm 121.500000 :start 1 :beat 2.0 }\n",
+            )
+            .unwrap();
             let mut buf = [0u8; 1024];
             let mut seen = String::new();
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -556,7 +652,10 @@ mod tests {
         assert_eq!(state.link_peers, 2);
         assert!((state.link_bpm - 121.5).abs() < 1e-9);
         assert_eq!(state.version.as_deref(), Some("1.2.0"));
-        assert!(carabiner.lock_tempo(128.0).is_err(), "cannot lock tempo while sync is off");
+        assert!(
+            carabiner.lock_tempo(128.0).is_err(),
+            "cannot lock tempo while sync is off"
+        );
         carabiner.start_transport();
         let seen = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(seen.contains("version\n"));

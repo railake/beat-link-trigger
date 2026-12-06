@@ -3,7 +3,9 @@
 //! built and tested without hardware. Port of `simulator.clj`.
 
 use crate::legacy::{parse_edn, Edn};
-use beat_link::data::{BeatGrid, CueList, SongStructure, TrackMetadata, WaveformDetail, WaveformPreview, WaveformStyle};
+use beat_link::data::{
+    BeatGrid, CueList, SongStructure, TrackMetadata, WaveformDetail, WaveformPreview, WaveformStyle,
+};
 use beat_link::packets::{Beat, CdjStatus, CdjStatusBuilder, TrackSourceSlot, TrackType};
 use beat_link::util::{percentage_to_pitch, pitch_to_multiplier};
 use beat_link::TrackData;
@@ -30,10 +32,16 @@ const SAMPLES: [SampleFiles; 2] = [
     SampleFiles {
         metadata: include_str!("../../../resources/beat_link_trigger/sampleTracks/1/metadata.edn"),
         grid: include_str!("../../../resources/beat_link_trigger/sampleTracks/1/beat-grid.edn"),
-        signature: include_str!("../../../resources/beat_link_trigger/sampleTracks/1/signature.edn"),
+        signature: include_str!(
+            "../../../resources/beat_link_trigger/sampleTracks/1/signature.edn"
+        ),
         art: include_bytes!("../../../resources/beat_link_trigger/sampleTracks/1/art.jpg"),
-        preview: include_bytes!("../../../resources/beat_link_trigger/sampleTracks/1/preview-color.data"),
-        detail: include_bytes!("../../../resources/beat_link_trigger/sampleTracks/1/detail-color.data"),
+        preview: include_bytes!(
+            "../../../resources/beat_link_trigger/sampleTracks/1/preview-color.data"
+        ),
+        detail: include_bytes!(
+            "../../../resources/beat_link_trigger/sampleTracks/1/detail-color.data"
+        ),
         cues: &[
             include_bytes!("../../../resources/beat_link_trigger/sampleTracks/1/cue-list-0.kaitai"),
             include_bytes!("../../../resources/beat_link_trigger/sampleTracks/1/cue-list-1.kaitai"),
@@ -43,32 +51,56 @@ const SAMPLES: [SampleFiles; 2] = [
     SampleFiles {
         metadata: include_str!("../../../resources/beat_link_trigger/sampleTracks/2/metadata.edn"),
         grid: include_str!("../../../resources/beat_link_trigger/sampleTracks/2/beat-grid.edn"),
-        signature: include_str!("../../../resources/beat_link_trigger/sampleTracks/2/signature.edn"),
+        signature: include_str!(
+            "../../../resources/beat_link_trigger/sampleTracks/2/signature.edn"
+        ),
         art: include_bytes!("../../../resources/beat_link_trigger/sampleTracks/2/art.jpg"),
-        preview: include_bytes!("../../../resources/beat_link_trigger/sampleTracks/2/preview-color.data"),
-        detail: include_bytes!("../../../resources/beat_link_trigger/sampleTracks/2/detail-color.data"),
+        preview: include_bytes!(
+            "../../../resources/beat_link_trigger/sampleTracks/2/preview-color.data"
+        ),
+        detail: include_bytes!(
+            "../../../resources/beat_link_trigger/sampleTracks/2/detail-color.data"
+        ),
         cues: &[
             include_bytes!("../../../resources/beat_link_trigger/sampleTracks/2/cue-list-0.kaitai"),
             include_bytes!("../../../resources/beat_link_trigger/sampleTracks/2/cue-list-1.kaitai"),
         ],
-        structure: Some(include_bytes!("../../../resources/beat_link_trigger/sampleTracks/2/song-structure.kaitai")),
+        structure: Some(include_bytes!(
+            "../../../resources/beat_link_trigger/sampleTracks/2/song-structure.kaitai"
+        )),
     },
 ];
 
 fn edn_label(e: Option<&Edn>) -> Option<beat_link::data::SearchableItem> {
-    e.and_then(Edn::as_str).map(|s| beat_link::data::SearchableItem { id: 0, label: s.to_string() })
+    e.and_then(Edn::as_str)
+        .map(|s| beat_link::data::SearchableItem {
+            id: 0,
+            label: s.to_string(),
+        })
 }
 
 fn load_sample(i: usize, s: &SampleFiles) -> Arc<TrackData> {
     let md = parse_edn(s.metadata).unwrap_or(Edn::Nil);
     let metadata = TrackMetadata {
-        title: md.get("title").and_then(Edn::as_str).unwrap_or("").to_string(),
+        title: md
+            .get("title")
+            .and_then(Edn::as_str)
+            .unwrap_or("")
+            .to_string(),
         artist: edn_label(md.get("artist")),
         album: edn_label(md.get("album")),
         genre: edn_label(md.get("genre")),
         key: edn_label(md.get("key")),
-        comment: md.get("comment").and_then(Edn::as_str).unwrap_or("").to_string(),
-        date_added: md.get("date-added").and_then(Edn::as_str).unwrap_or("").to_string(),
+        comment: md
+            .get("comment")
+            .and_then(Edn::as_str)
+            .unwrap_or("")
+            .to_string(),
+        date_added: md
+            .get("date-added")
+            .and_then(Edn::as_str)
+            .unwrap_or("")
+            .to_string(),
         duration: md.get("duration").and_then(Edn::as_i64).unwrap_or(0) as u32,
         tempo: md.get("tempo").and_then(Edn::as_i64).unwrap_or(0) as u32,
         rating: md.get("rating").and_then(Edn::as_i64).unwrap_or(0) as u32,
@@ -77,9 +109,17 @@ fn load_sample(i: usize, s: &SampleFiles) -> Arc<TrackData> {
     };
     let grid = parse_edn(s.grid).ok().and_then(|g| {
         let parts = g.as_seq()?.to_vec();
-        let ints = |e: &Edn| -> Vec<i64> { e.as_seq().map(|v| v.iter().filter_map(Edn::as_i64).collect()).unwrap_or_default() };
+        let ints = |e: &Edn| -> Vec<i64> {
+            e.as_seq()
+                .map(|v| v.iter().filter_map(Edn::as_i64).collect())
+                .unwrap_or_default()
+        };
         let (bars, times, bpms) = (ints(&parts[0]), ints(&parts[1]), ints(&parts[2]));
-        Some(BeatGrid::new(bars.iter().map(|b| *b as u16).collect(), bpms.iter().map(|b| *b as u16).collect(), times.iter().map(|t| *t as u32).collect()))
+        Some(BeatGrid::new(
+            bars.iter().map(|b| *b as u16).collect(),
+            bpms.iter().map(|b| *b as u16).collect(),
+            times.iter().map(|t| *t as u32).collect(),
+        ))
     });
     let mut cues = CueList::default();
     // The Java version saved these tags as bare bodies, without section headers.
@@ -88,30 +128,55 @@ fn load_sample(i: usize, s: &SampleFiles) -> Arc<TrackData> {
     }
     let structure = s.structure.and_then(SongStructure::from_pssi);
     let mut data = TrackData {
-        reference: Some(beat_link::data::DataReference::new(0, TrackSourceSlot::Collection, i as u32 + 1, TrackType::Rekordbox)),
+        reference: Some(beat_link::data::DataReference::new(
+            0,
+            TrackSourceSlot::Collection,
+            i as u32 + 1,
+            TrackType::Rekordbox,
+        )),
         metadata: Some(metadata),
         beat_grid: grid.map(Arc::new),
         cue_list: Some(cues),
-        preview: Some(WaveformPreview { style: WaveformStyle::Rgb, data: s.preview.to_vec() }),
-        detail: Some(WaveformDetail { style: WaveformStyle::Rgb, data: s.detail.to_vec() }),
+        preview: Some(WaveformPreview {
+            style: WaveformStyle::Rgb,
+            data: s.preview.to_vec(),
+        }),
+        detail: Some(WaveformDetail {
+            style: WaveformStyle::Rgb,
+            data: s.detail.to_vec(),
+        }),
         color_detail: Some(s.detail.to_vec()),
         song_structure: structure,
         artwork: Some(s.art.to_vec()),
         signature: None,
+        // The Java version saved only the RGB waveforms.
+        ..Default::default()
     };
-    data.signature = data.compute_signature().or_else(|| parse_edn(s.signature).ok().and_then(|e| e.as_str().map(str::to_string)));
+    data.signature = data.compute_signature().or_else(|| {
+        parse_edn(s.signature)
+            .ok()
+            .and_then(|e| e.as_str().map(str::to_string))
+    });
     Arc::new(data)
 }
 
 /// The bundled sample tracks.
 pub fn sample_tracks() -> &'static [Arc<TrackData>] {
     static TRACKS: OnceLock<Vec<Arc<TrackData>>> = OnceLock::new();
-    TRACKS.get_or_init(|| SAMPLES.iter().enumerate().map(|(i, s)| load_sample(i, s)).collect())
+    TRACKS.get_or_init(|| {
+        SAMPLES
+            .iter()
+            .enumerate()
+            .map(|(i, s)| load_sample(i, s))
+            .collect()
+    })
 }
 
 /// The signature stored alongside a sample track by the Java version.
 pub fn stored_sample_signature(i: usize) -> Option<String> {
-    parse_edn(SAMPLES.get(i)?.signature).ok().and_then(|e| e.as_str().map(str::to_string))
+    parse_edn(SAMPLES.get(i)?.signature)
+        .ok()
+        .and_then(|e| e.as_str().map(str::to_string))
 }
 
 /// What a simulated player is doing.
@@ -132,7 +197,18 @@ pub struct SimulatedPlayer {
 
 impl SimulatedPlayer {
     pub fn new(number: u8) -> Self {
-        SimulatedPlayer { number, track: None, playing: false, on_air: true, master: false, synced: false, pitch_percent: 0.0, position_ms: 0.0, last_beat: None, packet_number: 0 }
+        SimulatedPlayer {
+            number,
+            track: None,
+            playing: false,
+            on_air: true,
+            master: false,
+            synced: false,
+            pitch_percent: 0.0,
+            position_ms: 0.0,
+            last_beat: None,
+            packet_number: 0,
+        }
     }
 
     pub fn track_data(&self) -> Option<Arc<TrackData>> {
@@ -155,7 +231,11 @@ impl SimulatedPlayer {
         self.packet_number += 1;
         let pitch = percentage_to_pitch(self.pitch_percent);
         let (bpm, beat, bar) = match (self.grid(), self.beat()) {
-            (Some(g), Some(b)) => (u32::from(g.bpm(b)), Some(b as u32), g.beat_within_bar(b) as u8),
+            (Some(g), Some(b)) => (
+                u32::from(g.bpm(b)),
+                Some(b as u32),
+                g.beat_within_bar(b) as u8,
+            ),
             _ => (beat_link::util::NO_BPM, None, 0),
         };
         let loaded = self.track.is_some();
@@ -165,8 +245,16 @@ impl SimulatedPlayer {
                 device_name: "Simulated CDJ".into(),
                 address: Ipv4Addr::LOCALHOST,
                 track_source_player: if loaded { self.number } else { 0 },
-                track_source_slot: if loaded { TrackSourceSlot::Collection } else { TrackSourceSlot::NoTrack },
-                track_type: if loaded { TrackType::Rekordbox } else { TrackType::NoTrack },
+                track_source_slot: if loaded {
+                    TrackSourceSlot::Collection
+                } else {
+                    TrackSourceSlot::NoTrack
+                },
+                track_type: if loaded {
+                    TrackType::Rekordbox
+                } else {
+                    TrackType::NoTrack
+                },
                 rekordbox_id: self.track.map(|t| t as u32 + 1).unwrap_or(0),
                 track_number: self.track.map(|t| t as u32 + 1).unwrap_or(0),
                 pitch,
@@ -188,8 +276,15 @@ impl SimulatedPlayer {
     fn beat_packet(&self) -> Option<Arc<Beat>> {
         let g = self.grid()?;
         let b = self.beat()?;
-        let tempo = f64::from(g.bpm(b)) / 100.0 * pitch_to_multiplier(percentage_to_pitch(self.pitch_percent));
-        let bytes = Beat::build_bytes(self.number, "Simulated CDJ", tempo, g.beat_within_bar(b) as u8, percentage_to_pitch(self.pitch_percent));
+        let tempo = f64::from(g.bpm(b)) / 100.0
+            * pitch_to_multiplier(percentage_to_pitch(self.pitch_percent));
+        let bytes = Beat::build_bytes(
+            self.number,
+            "Simulated CDJ",
+            tempo,
+            g.beat_within_bar(b) as u8,
+            percentage_to_pitch(self.pitch_percent),
+        );
         let mut beat = Beat::parse(&bytes, Ipv4Addr::LOCALHOST).ok()?;
         beat.tempo_master = self.master;
         beat.synced = self.synced;
@@ -212,13 +307,21 @@ type Sink = Arc<dyn Fn(SimEvent) + Send + Sync>;
 pub struct Simulator {
     players: Mutex<BTreeMap<u8, SimulatedPlayer>>,
     running: Arc<AtomicBool>,
+    /// When set (DVS / Performance mode), the audio engine owns the playhead and
+    /// this loop only emits status/beats from the position it is given.
+    pub external_transport: AtomicBool,
     sink: Sink,
 }
 
 impl Simulator {
     /// Start a simulator that reports to `sink`.
     pub fn start(sink: Sink) -> Arc<Simulator> {
-        let sim = Arc::new(Simulator { players: Mutex::new(BTreeMap::new()), running: Arc::new(AtomicBool::new(true)), sink });
+        let sim = Arc::new(Simulator {
+            players: Mutex::new(BTreeMap::new()),
+            running: Arc::new(AtomicBool::new(true)),
+            external_transport: AtomicBool::new(false),
+            sink,
+        });
         let w = Arc::downgrade(&sim);
         let running = sim.running.clone();
         thread::Builder::new()
@@ -247,13 +350,22 @@ impl Simulator {
         let mut events = Vec::new();
         {
             let mut players = self.players.lock();
+            let external = self.external_transport.load(Ordering::SeqCst);
             for p in players.values_mut() {
                 if p.playing && p.track.is_some() {
-                    p.position_ms += elapsed_ms * pitch_to_multiplier(percentage_to_pitch(p.pitch_percent));
-                    let duration = p.track_data().and_then(|t| t.metadata.as_ref().map(|m| f64::from(m.duration) * 1000.0)).unwrap_or(0.0);
-                    if p.position_ms >= duration {
-                        p.position_ms = duration;
-                        p.playing = false;
+                    if !external {
+                        p.position_ms +=
+                            elapsed_ms * pitch_to_multiplier(percentage_to_pitch(p.pitch_percent));
+                        let duration = p
+                            .track_data()
+                            .and_then(|t| {
+                                t.metadata.as_ref().map(|m| f64::from(m.duration) * 1000.0)
+                            })
+                            .unwrap_or(0.0);
+                        if p.position_ms >= duration {
+                            p.position_ms = duration;
+                            p.playing = false;
+                        }
                     }
                     let beat = p.beat();
                     if beat != p.last_beat {
@@ -352,7 +464,12 @@ mod tests {
         // The Rust signature algorithm reproduces the Java SignatureFinder exactly.
         for i in 0..2 {
             let computed = sample_tracks()[i].compute_signature().unwrap();
-            assert_eq!(Some(computed), stored_sample_signature(i), "signature mismatch for sample {}", i + 1);
+            assert_eq!(
+                Some(computed),
+                stored_sample_signature(i),
+                "signature mismatch for sample {}",
+                i + 1
+            );
         }
     }
 
@@ -371,7 +488,16 @@ mod tests {
         thread::sleep(Duration::from_millis(1200));
         sim.stop();
         let ev = events.lock();
-        let statuses: Vec<&Arc<CdjStatus>> = ev.iter().filter_map(|e| if let SimEvent::Status(s) = e { Some(s) } else { None }).collect();
+        let statuses: Vec<&Arc<CdjStatus>> = ev
+            .iter()
+            .filter_map(|e| {
+                if let SimEvent::Status(s) = e {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let beats = ev.iter().filter(|e| matches!(e, SimEvent::Beat(_))).count();
         assert!(statuses.len() >= 4);
         assert!(statuses.last().unwrap().is_playing());

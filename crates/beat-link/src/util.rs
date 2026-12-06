@@ -53,11 +53,13 @@ pub enum PacketType {
     MixerStatus,
     SyncControl,
     LoadSettingsCommand,
+    DeviceSettingsRequest,
+    DeviceSettingsResponse,
 }
 
 impl PacketType {
     /// All packet types, used to build lookup tables.
-    pub const ALL: [PacketType; 25] = [
+    pub const ALL: [PacketType; 27] = [
         PacketType::FaderStartCommand,
         PacketType::ChannelsOnAir,
         PacketType::MediaQuery,
@@ -83,6 +85,8 @@ impl PacketType {
         PacketType::MixerStatus,
         PacketType::SyncControl,
         PacketType::LoadSettingsCommand,
+        PacketType::DeviceSettingsRequest,
+        PacketType::DeviceSettingsResponse,
     ];
 
     /// The byte value that identifies this packet type.
@@ -113,6 +117,8 @@ impl PacketType {
             PacketType::MixerStatus => 0x29,
             PacketType::SyncControl => 0x2a,
             PacketType::LoadSettingsCommand => 0x34,
+            PacketType::DeviceSettingsRequest => 0x46,
+            PacketType::DeviceSettingsResponse => 0x47,
         }
     }
 
@@ -167,6 +173,8 @@ impl PacketType {
             PacketType::MixerStatus => "Mixer Status",
             PacketType::SyncControl => "Sync Control",
             PacketType::LoadSettingsCommand => "Load Settings Command",
+            PacketType::DeviceSettingsRequest => "Device Settings Request",
+            PacketType::DeviceSettingsResponse => "Device Settings Response",
         }
     }
 
@@ -184,7 +192,10 @@ impl PacketType {
 /// protocol ports (the logical port, even when sockets are bound elsewhere for tests).
 pub fn validate_header(data: &[u8], port: u16) -> Option<PacketType> {
     if data.len() <= PACKET_TYPE_OFFSET {
-        log::debug!("Packet too short to be a Pro DJ Link packet ({} bytes).", data.len());
+        log::debug!(
+            "Packet too short to be a Pro DJ Link packet ({} bytes).",
+            data.len()
+        );
         return None;
     }
     if data[..MAGIC_HEADER.len()] != MAGIC_HEADER {
@@ -299,7 +310,11 @@ pub fn same_network(prefix_length: u8, a: Ipv4Addr, b: Ipv4Addr) -> bool {
     if prefix_length == 0 {
         return true;
     }
-    let mask: u32 = if prefix_length >= 32 { u32::MAX } else { u32::MAX << (32 - prefix_length) };
+    let mask: u32 = if prefix_length >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix_length)
+    };
     (u32::from(a) & mask) == (u32::from(b) & mask)
 }
 
@@ -334,7 +349,10 @@ mod tests {
         number_to_bytes(0x1234_5678, &mut buf, 2, 4);
         assert_eq!(buf, [0, 0, 0x12, 0x34, 0x56, 0x78, 0, 0]);
         assert_eq!(bytes_to_number(&buf, 2, 4), 0x1234_5678);
-        assert_eq!(bytes_to_number_le(&[0x78, 0x56, 0x34, 0x12], 0, 4), 0x1234_5678);
+        assert_eq!(
+            bytes_to_number_le(&[0x78, 0x56, 0x34, 0x12], 0, 4),
+            0x1234_5678
+        );
     }
 
     #[test]
@@ -346,8 +364,14 @@ mod tests {
 
     #[test]
     fn packet_lookup_uses_port() {
-        assert_eq!(PacketType::lookup(UPDATE_PORT, 0x0a), Some(PacketType::CdjStatus));
-        assert_eq!(PacketType::lookup(ANNOUNCEMENT_PORT, 0x0a), Some(PacketType::DeviceHello));
+        assert_eq!(
+            PacketType::lookup(UPDATE_PORT, 0x0a),
+            Some(PacketType::CdjStatus)
+        );
+        assert_eq!(
+            PacketType::lookup(ANNOUNCEMENT_PORT, 0x0a),
+            Some(PacketType::DeviceHello)
+        );
         assert_eq!(PacketType::lookup(BEAT_PORT, 0x28), Some(PacketType::Beat));
         assert_eq!(PacketType::lookup(BEAT_PORT, 0x0a), None);
     }
@@ -371,6 +395,9 @@ mod tests {
 
     #[test]
     fn hi_res_art() {
-        assert_eq!(high_resolution_path("/PIONEER/ART/a1.jpg"), "/PIONEER/ART/a1_m.jpg");
+        assert_eq!(
+            high_resolution_path("/PIONEER/ART/a1.jpg"),
+            "/PIONEER/ART/a1_m.jpg"
+        );
     }
 }

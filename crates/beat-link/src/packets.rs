@@ -15,9 +15,17 @@ use std::sync::Arc;
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PacketError {
     #[error("{kind} packet must be at least {needed} bytes, got {got}")]
-    TooShort { kind: &'static str, needed: usize, got: usize },
+    TooShort {
+        kind: &'static str,
+        needed: usize,
+        got: usize,
+    },
     #[error("{kind} packet must be exactly {needed} bytes, got {got}")]
-    WrongLength { kind: &'static str, needed: usize, got: usize },
+    WrongLength {
+        kind: &'static str,
+        needed: usize,
+        got: usize,
+    },
     #[error("packet does not have a valid Pro DJ Link header")]
     BadHeader,
 }
@@ -58,9 +66,17 @@ impl DeviceAnnouncement {
 
     /// Parse a keep-alive packet, optionally overriding the device number (used to fan
     /// one Opus Quad announcement out into four virtual players).
-    pub fn parse_as(data: &[u8], address: Ipv4Addr, number: Option<u8>) -> Result<Self, PacketError> {
+    pub fn parse_as(
+        data: &[u8],
+        address: Ipv4Addr,
+        number: Option<u8>,
+    ) -> Result<Self, PacketError> {
         if data.len() < Self::LENGTH {
-            return Err(PacketError::TooShort { kind: "Device announcement", needed: Self::LENGTH, got: data.len() });
+            return Err(PacketError::TooShort {
+                kind: "Device announcement",
+                needed: Self::LENGTH,
+                got: data.len(),
+            });
         }
         let bytes = data[..Self::LENGTH].to_vec();
         Ok(DeviceAnnouncement {
@@ -157,14 +173,24 @@ impl UpdateHeader {
     fn new(data: &[u8], address: Ipv4Addr, device_number_offset: usize) -> Self {
         let device_name = read_name(data, 0x0b, 20);
         let raw_number = data[device_number_offset];
-        let device_number =
-            if device_name == OPUS_NAME { util::translate_opus_player_numbers(raw_number) } else { raw_number };
-        UpdateHeader { address, timestamp: monotonic_nanos(), device_name, device_number, bytes: data.to_vec() }
+        let device_number = if device_name == OPUS_NAME {
+            util::translate_opus_player_numbers(raw_number)
+        } else {
+            raw_number
+        };
+        UpdateHeader {
+            address,
+            timestamp: monotonic_nanos(),
+            device_name,
+            device_number,
+            bytes: data.to_vec(),
+        }
     }
 
     /// Whether this came from an older CDJ-900 or CDJ-2000 (pre-nexus) player.
     pub fn is_pre_nexus_cdj(&self) -> bool {
-        self.device_name.starts_with("CDJ") && (self.device_name.ends_with("900") || self.device_name.ends_with("2000"))
+        self.device_name.starts_with("CDJ")
+            && (self.device_name.ends_with("900") || self.device_name.ends_with("2000"))
     }
 
     pub fn is_from_opus_quad(&self) -> bool {
@@ -421,21 +447,33 @@ impl CdjStatus {
     /// Parse a CDJ status packet received from `address`.
     pub fn parse(data: &[u8], address: Ipv4Addr) -> Result<Self, PacketError> {
         if data.len() < Self::MINIMUM_PACKET_SIZE {
-            return Err(PacketError::TooShort { kind: "CDJ status", needed: Self::MINIMUM_PACKET_SIZE, got: data.len() });
+            return Err(PacketError::TooShort {
+                kind: "CDJ status",
+                needed: Self::MINIMUM_PACKET_SIZE,
+                got: data.len(),
+            });
         }
         let reported = bytes_to_number(data, 0x22, 2) as usize + 0x24;
         if reported != data.len() {
-            log::trace!("CDJ status reported length {} but was {}", reported, data.len());
+            log::trace!(
+                "CDJ status reported length {} but was {}",
+                reported,
+                data.len()
+            );
         }
         let mut header = UpdateHeader::new(data, address, DEVICE_NUMBER_OFFSET);
         let source_byte = data[0x28];
-        let (track_source_player, track_source_slot) = if header.is_from_opus_quad() && source_byte < 16 {
-            // The Opus Quad always reports USB, and we pretend the archive is loaded.
-            header.bytes[Self::LOCAL_USB_STATE] = 0;
-            (util::translate_opus_player_numbers(source_byte), TrackSourceSlot::UsbSlot)
-        } else {
-            (source_byte, TrackSourceSlot::from_protocol(data[0x29]))
-        };
+        let (track_source_player, track_source_slot) =
+            if header.is_from_opus_quad() && source_byte < 16 {
+                // The Opus Quad always reports USB, and we pretend the archive is loaded.
+                header.bytes[Self::LOCAL_USB_STATE] = 0;
+                (
+                    util::translate_opus_player_numbers(source_byte),
+                    TrackSourceSlot::UsbSlot,
+                )
+            } else {
+                (source_byte, TrackSourceSlot::from_protocol(data[0x29]))
+            };
         Ok(CdjStatus {
             track_source_player,
             track_source_slot,
@@ -468,7 +506,12 @@ impl CdjStatus {
     /// source "player" becomes the USB slot whose archive holds the track, the rekordbox
     /// id becomes the id within that archive, and the local USB state reports whether an
     /// archive is attached for this deck. Only meaningful for Opus Quad packets.
-    pub fn apply_opus_translation(&mut self, source_player: u8, rekordbox_id: u32, archive_present: bool) {
+    pub fn apply_opus_translation(
+        &mut self,
+        source_player: u8,
+        rekordbox_id: u32,
+        archive_present: bool,
+    ) {
         if !self.header.is_from_opus_quad() || self.raw_track_source_byte() >= 16 {
             return;
         }
@@ -533,7 +576,8 @@ impl CdjStatus {
             self.flag(flags::PLAYING)
         } else {
             matches!(self.play_state_1, PlayState1::Playing | PlayState1::Looping)
-                || (self.play_state_1 == PlayState1::Searching && self.play_state_2 == PlayState2::Moving)
+                || (self.play_state_1 == PlayState1::Searching
+                    && self.play_state_2 == PlayState2::Moving)
         }
     }
     pub fn is_bpm_only_synced(&self) -> bool {
@@ -825,7 +869,12 @@ impl CdjStatusBuilder {
         .protocol_value();
         b[0x9e] = if self.master { 1 } else { 0 };
         b[CdjStatus::MASTER_HAND_OFF] = self.handing_master_to;
-        util::number_to_bytes(u64::from(self.beat_number.unwrap_or(u32::MAX)), &mut b, 0xa0, 4);
+        util::number_to_bytes(
+            u64::from(self.beat_number.unwrap_or(u32::MAX)),
+            &mut b,
+            0xa0,
+            4,
+        );
         util::number_to_bytes(u64::from(self.cue_countdown), &mut b, 0xa4, 2);
         b[0xa6] = self.beat_within_bar;
         util::number_to_bytes(self.pitch.max(0) as u64, &mut b, 0xc0, 4);
@@ -860,7 +909,11 @@ impl MixerStatus {
 
     pub fn parse(data: &[u8], address: Ipv4Addr) -> Result<Self, PacketError> {
         if data.len() < Self::MINIMUM_PACKET_SIZE {
-            return Err(PacketError::TooShort { kind: "Mixer status", needed: Self::MINIMUM_PACKET_SIZE, got: data.len() });
+            return Err(PacketError::TooShort {
+                kind: "Mixer status",
+                needed: Self::MINIMUM_PACKET_SIZE,
+                got: data.len(),
+            });
         }
         Ok(MixerStatus {
             header: UpdateHeader::new(data, address, DEVICE_NUMBER_OFFSET),
@@ -916,7 +969,11 @@ impl Beat {
 
     pub fn parse(data: &[u8], address: Ipv4Addr) -> Result<Self, PacketError> {
         if data.len() < Self::LENGTH {
-            return Err(PacketError::TooShort { kind: "Beat", needed: Self::LENGTH, got: data.len() });
+            return Err(PacketError::TooShort {
+                kind: "Beat",
+                needed: Self::LENGTH,
+                got: data.len(),
+            });
         }
         let header = UpdateHeader::new(&data[..Self::LENGTH], address, DEVICE_NUMBER_OFFSET);
         let number = header.device_number;
@@ -964,7 +1021,13 @@ impl Beat {
     }
 
     /// Build a beat packet as a player would send it.
-    pub fn build_bytes(device_number: u8, device_name: &str, tempo: f64, beat_within_bar: u8, pitch: i64) -> Vec<u8> {
+    pub fn build_bytes(
+        device_number: u8,
+        device_name: &str,
+        tempo: f64,
+        beat_within_bar: u8,
+        pitch: i64,
+    ) -> Vec<u8> {
         let beat_ms = (60_000.0 / tempo.max(1.0)) as u64;
         let mut payload = BEAT_PAYLOAD;
         payload[0x02] = device_number;
@@ -1004,7 +1067,9 @@ pub const BEAT_PAYLOAD: [u8; 0x41] = {
         }
         g += 1;
     }
-    let tail = [0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x0d];
+    let tail = [
+        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x0d,
+    ];
     let mut t = 0;
     while t < 12 {
         p[0x41 - 12 + t] = tail[t];
@@ -1029,7 +1094,11 @@ impl PrecisePosition {
 
     pub fn parse(data: &[u8], address: Ipv4Addr) -> Result<Self, PacketError> {
         if data.len() < Self::LENGTH {
-            return Err(PacketError::TooShort { kind: "Precise position", needed: Self::LENGTH, got: data.len() });
+            return Err(PacketError::TooShort {
+                kind: "Precise position",
+                needed: Self::LENGTH,
+                got: data.len(),
+            });
         }
         let mut raw_pitch = bytes_to_number(data, 0x2c, 4) as i64;
         if raw_pitch > 0x8000_0000 {
@@ -1069,6 +1138,20 @@ pub enum DeviceUpdate {
 }
 
 impl DeviceUpdate {
+    /// Replace the receipt time with when the packet actually arrived (see
+    /// [`crate::network::Arrival::time`]). Only possible before the update is shared.
+    pub fn set_timestamp(&mut self, timestamp: u64) {
+        let header = match self {
+            DeviceUpdate::Cdj(s) => Arc::get_mut(s).map(|s| &mut s.header),
+            DeviceUpdate::Mixer(s) => Arc::get_mut(s).map(|s| &mut s.header),
+            DeviceUpdate::Beat(s) => Arc::get_mut(s).map(|s| &mut s.header),
+            DeviceUpdate::Position(s) => Arc::get_mut(s).map(|s| &mut s.header),
+        };
+        if let Some(h) = header {
+            h.timestamp = timestamp;
+        }
+    }
+
     pub fn header(&self) -> &UpdateHeader {
         match self {
             DeviceUpdate::Cdj(s) => &s.header,
@@ -1170,10 +1253,16 @@ pub struct DeviceReference {
 
 impl DeviceReference {
     pub fn for_announcement(a: &DeviceAnnouncement) -> Self {
-        DeviceReference { number: a.number, address: a.address }
+        DeviceReference {
+            number: a.number,
+            address: a.address,
+        }
     }
     pub fn for_update(u: &DeviceUpdate) -> Self {
-        DeviceReference { number: u.device_number(), address: u.address() }
+        DeviceReference {
+            number: u.device_number(),
+            address: u.address(),
+        }
     }
 }
 
@@ -1218,7 +1307,10 @@ mod tests {
     fn beat_round_trip() {
         let bytes = Beat::build_bytes(2, "CDJ-2000NXS2", 128.0, 3, util::NEUTRAL_PITCH);
         assert_eq!(bytes.len(), Beat::LENGTH);
-        assert_eq!(util::validate_header(&bytes, util::BEAT_PORT), Some(PacketType::Beat));
+        assert_eq!(
+            util::validate_header(&bytes, util::BEAT_PORT),
+            Some(PacketType::Beat)
+        );
         let beat = Beat::parse(&bytes, Ipv4Addr::LOCALHOST).unwrap();
         assert_eq!(beat.device_number(), 2);
         assert_eq!(beat.beat_within_bar(), 3);
@@ -1229,7 +1321,10 @@ mod tests {
 
     #[test]
     fn cue_countdown_format() {
-        let mut b = CdjStatusBuilder { cue_countdown: 5, ..Default::default() };
+        let mut b = CdjStatusBuilder {
+            cue_countdown: 5,
+            ..Default::default()
+        };
         assert_eq!(b.build().format_cue_countdown(), "01.1");
         b.cue_countdown = 511;
         assert_eq!(b.build().format_cue_countdown(), "--.-");
