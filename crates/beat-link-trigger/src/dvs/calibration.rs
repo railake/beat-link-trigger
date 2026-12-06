@@ -163,7 +163,16 @@ pub fn calibrate_stopped(frames: &[f32], sample_rate: f64) -> CalibrationReport 
 }
 
 /// Check the signal with the record playing at ±0%.
-pub fn calibrate_playing(frames: &[f32], sample_rate: f64, format: &'static TimecodeFormat, noise_threshold: f32) -> CalibrationReport {
+///
+/// `swap_channels` must match the live decoder setting so a corrected cable swap
+/// is not reported as a critical left/right flip.
+pub fn calibrate_playing(
+    frames: &[f32],
+    sample_rate: f64,
+    format: &'static TimecodeFormat,
+    noise_threshold: f32,
+    swap_channels: bool,
+) -> CalibrationReport {
     let s = stats(frames, sample_rate);
     let level = s.rms[0].max(s.rms[1]);
     let mut issues = Vec::new();
@@ -189,6 +198,7 @@ pub fn calibrate_playing(frames: &[f32], sample_rate: f64, format: &'static Time
 
     let mut decoder = Decoder::new(format, sample_rate);
     decoder.noise_threshold = noise_threshold;
+    decoder.swap_channels = swap_channels;
     let block = ((sample_rate / 100.0) as usize).max(1) * 2;
     let mut speed = 0.0;
     for chunk in frames.chunks(block) {
@@ -228,15 +238,22 @@ mod tests {
 
     #[test]
     fn good_setup_passes() {
-        let r = calibrate_playing(&playing(0.4, false), RATE, &FORMATS[0], 0.01);
+        let r = calibrate_playing(&playing(0.4, false), RATE, &FORMATS[0], 0.01, false);
         assert_eq!(r.issues, vec![]);
         assert!((r.measured_speed.unwrap() - 1.0).abs() < 0.01);
     }
 
     #[test]
     fn detects_flipped_cables() {
-        let r = calibrate_playing(&playing(0.4, true), RATE, &FORMATS[0], 0.01);
+        let r = calibrate_playing(&playing(0.4, true), RATE, &FORMATS[0], 0.01, false);
         assert_eq!(r.issues, vec![CalibrationIssue::LeftRightFlipped]);
+    }
+
+    #[test]
+    fn swap_channels_setting_corrects_flipped_cables() {
+        let r = calibrate_playing(&playing(0.4, true), RATE, &FORMATS[0], 0.01, true);
+        assert_eq!(r.issues, vec![]);
+        assert!((r.measured_speed.unwrap() - 1.0).abs() < 0.01);
     }
 
     #[test]
@@ -244,26 +261,26 @@ mod tests {
         let both = playing(0.4, false);
         let left_only: Vec<f32> = both.chunks(2).flat_map(|f| [f[0], 0.0]).collect();
         assert_eq!(
-            calibrate_playing(&left_only, RATE, &FORMATS[0], 0.01).issues,
+            calibrate_playing(&left_only, RATE, &FORMATS[0], 0.01, false).issues,
             vec![CalibrationIssue::NoSignalRight]
         );
         let mono: Vec<f32> = both.chunks(2).flat_map(|f| [f[0], f[0]]).collect();
-        assert!(calibrate_playing(&mono, RATE, &FORMATS[0], 0.01).issues.contains(&CalibrationIssue::Mono));
+        assert!(calibrate_playing(&mono, RATE, &FORMATS[0], 0.01, false).issues.contains(&CalibrationIssue::Mono));
         assert_eq!(
-            calibrate_playing(&vec![0.0; 2000], RATE, &FORMATS[0], 0.01).issues,
+            calibrate_playing(&vec![0.0; 2000], RATE, &FORMATS[0], 0.01, false).issues,
             vec![CalibrationIssue::NoSignal]
         );
     }
 
     #[test]
     fn detects_level_problems() {
-        assert!(calibrate_playing(&playing(1.2, false), RATE, &FORMATS[0], 0.01)
+        assert!(calibrate_playing(&playing(1.2, false), RATE, &FORMATS[0], 0.01, false)
             .issues
             .contains(&CalibrationIssue::Clipping));
-        assert!(calibrate_playing(&playing(0.8, false), RATE, &FORMATS[0], 0.01)
+        assert!(calibrate_playing(&playing(0.8, false), RATE, &FORMATS[0], 0.01, false)
             .issues
             .contains(&CalibrationIssue::InsufficientHeadroom));
-        assert!(calibrate_playing(&playing(0.02, false), RATE, &FORMATS[0], 0.005)
+        assert!(calibrate_playing(&playing(0.02, false), RATE, &FORMATS[0], 0.005, false)
             .issues
             .contains(&CalibrationIssue::LowSignal));
     }
@@ -273,7 +290,7 @@ mod tests {
         let mut g = TimecodeGenerator::new(&FORMATS[0], RATE, 20.0);
         g.level = 0.4;
         // A 45 RPM turntable playing a 33⅓ record.
-        let r = calibrate_playing(&g.take(STEP_SECONDS, 1.35), RATE, &FORMATS[0], 0.01);
+        let r = calibrate_playing(&g.take(STEP_SECONDS, 1.35), RATE, &FORMATS[0], 0.01, false);
         assert_eq!(r.issues, vec![CalibrationIssue::InvalidSignal]);
     }
 

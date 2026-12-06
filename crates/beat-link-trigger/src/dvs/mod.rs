@@ -149,6 +149,8 @@ impl DeckController {
             }
         }
         let moved_ms = r.speed * r.duration * 1000.0;
+        // Keep the last locked absolute across unlock gaps so a needle drop that
+        // loses lock for a few cycles can still be detected when lock returns.
         let absolute = if r.locked { r.position } else { None };
         let mut position = match (self.mode, absolute) {
             (ControlMode::Absolute, Some(abs)) => abs * 1000.0,
@@ -163,11 +165,15 @@ impl DeckController {
                 p
             }
         };
-        self.last_absolute = absolute;
+        if let Some(abs) = absolute {
+            self.last_absolute = Some(abs);
+        }
         position = if track_ms > 0.0 { position.clamp(0.0, track_ms) } else { position.max(0.0) };
         self.last_set_ms = Some(position);
-        let playing = r.signal && r.speed > 0.05;
-        let pitch_percent = if r.signal && r.speed.abs() > 0.05 {
+        // Reverse and backspin still count as playing; pitch magnitude follows |speed|.
+        let moving = r.signal && r.speed.abs() > 0.05;
+        let playing = moving;
+        let pitch_percent = if moving {
             ((r.speed.abs() - 1.0) * 100.0).clamp(-100.0, 100.0)
         } else {
             0.0
@@ -350,7 +356,9 @@ impl DvsEngine {
         let step = *step;
         let report = match step {
             CalibrationStep::Stopped => calibration::calibrate_stopped(buf, sample_rate),
-            CalibrationStep::Playing => calibration::calibrate_playing(buf, sample_rate, config.format(), config.noise_threshold),
+            CalibrationStep::Playing => {
+                calibration::calibrate_playing(buf, sample_rate, config.format(), config.noise_threshold, config.swap_channels)
+            }
         };
         if let Some(t) = report.noise_threshold {
             self.config.lock().noise_threshold = t;
@@ -387,6 +395,10 @@ impl DvsEngine {
             },
         };
         inner.status.player = Some(n);
+        // A free player clears a prior "all players in use" sticky error.
+        if inner.status.error.as_deref() == Some("All six simulated players are in use, so there is none for the turntable.") {
+            inner.status.error = None;
+        }
         let Some(player) = self.simulator.player(n) else { return };
         let track_ms = player
             .track_data()
@@ -469,7 +481,17 @@ impl DvsEngine {
                     }
                 }
                 match block {
-                    Ok(b) => engine.feed_run(Some(run), &b.frames, b.sample_rate),
+                    Ok(b) => {
+                        // Successful audio clears sticky timeout / device errors; drive_player
+                        // re-sets "all players in use" if that is still true.
+                        {
+                            let mut inner = engine.inner.lock();
+                            if inner.run == Some(run) {
+                                inner.status.error = None;
+                            }
+                        }
+                        engine.feed_run(Some(run), &b.frames, b.sample_rate);
+                    }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                         let mut inner = engine.inner.lock();
                         if inner.run == Some(run) && inner.status.error.is_none() {
@@ -677,5 +699,46 @@ mod tests {
         assert!(json.contains("\"left-channel\":2"));
         assert_eq!(serde_json::from_str::<DvsConfig>(&json).unwrap(), c);
         assert_eq!(serde_json::from_str::<DvsConfig>("{}").unwrap(), DvsConfig::default());
+    }
+
+    #[test]
+    fn relative_needle_drop_jumps_after_unlock_gap() {
+        let (sim, e) = engine(ControlMode::Relative);
+        let mut g = TimecodeGenerator::new(format::default_format(), RATE, 20.0);
+        g.level = 0.4;
+        play(&e, &mut g, 0.4, 1.0);
+        let n = e.status().player.unwrap();
+        sim.update(n, |p| p.position_ms = 10_000.0);
+        // Lift (silence unlocks) then drop farther along the record.
+        for _ in 0..20 {
+            e.feed(&vec![0.0; 960], RATE);
+        }
+        let mut g2 = TimecodeGenerator::new(format::default_format(), RATE, 40.0);
+        g2.level = 0.4;
+        play(&e, &mut g2, 0.5, 1.0);
+        let p = sim.player(n).unwrap();
+        // ~20s needle jump from the last locked absolute, plus a little play after lock.
+        assert!(
+            (p.position_ms - 30_000.0).abs() < 500.0,
+            "expected ~30s after drop, got {}ms",
+            p.position_ms
+        );
+        sim.stop();
+    }
+
+    #[test]
+    fn reverse_play_keeps_the_player_playing() {
+        let (sim, e) = engine(ControlMode::Relative);
+        let mut g = TimecodeGenerator::new(format::default_format(), RATE, 40.0);
+        g.level = 0.4;
+        play(&e, &mut g, 0.2, 1.0);
+        let n = e.status().player.unwrap();
+        sim.update(n, |p| p.position_ms = 20_000.0);
+        play(&e, &mut g, 0.3, -1.0);
+        let p = sim.player(n).unwrap();
+        assert!(p.playing, "reverse motion should still report playing");
+        assert!(p.pitch_percent.abs() < 2.0);
+        assert!(p.position_ms < 20_000.0, "playhead should move backward, got {}", p.position_ms);
+        sim.stop();
     }
 }
