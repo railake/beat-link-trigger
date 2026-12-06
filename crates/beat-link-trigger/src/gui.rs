@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod dvs;
+
 /// Which expression an editor window is editing.
 #[derive(Debug, Clone, PartialEq)]
 enum ExprTarget {
@@ -109,6 +111,8 @@ pub struct Gui {
     show_status: bool,
     show_carabiner: bool,
     show_simulator: bool,
+    show_dvs: bool,
+    dvs_window: dvs::DvsWindow,
     show_overlay: bool,
     show_playlist: bool,
     show_logs: bool,
@@ -156,6 +160,8 @@ impl Gui {
             show_status: false,
             show_carabiner: false,
             show_simulator: false,
+            show_dvs: false,
+            dvs_window: dvs::DvsWindow::default(),
             show_overlay: false,
             show_playlist: false,
             show_logs: false,
@@ -422,6 +428,7 @@ impl Gui {
                     ui.checkbox(&mut self.show_status, "Player Status");
                     ui.checkbox(&mut self.show_carabiner, "Ableton Link: Carabiner Connection");
                     ui.checkbox(&mut self.show_simulator, "Shallow Playback Simulator");
+                    ui.checkbox(&mut self.show_dvs, "DVS (Timecode Vinyl)");
                     ui.checkbox(&mut self.show_overlay, "OBS Overlay Web Server");
                     ui.checkbox(&mut self.show_playlist, "Playlist Writer");
                     ui.checkbox(&mut self.show_archives, "Opus Quad Metadata Archives");
@@ -1442,6 +1449,9 @@ impl eframe::App for Gui {
         }
         if self.show_simulator {
             self.simulator_window(ctx);
+        }
+        if self.show_dvs {
+            self.dvs_window.show(ctx, &self.app, &mut self.show_dvs);
         }
         if self.show_overlay {
             self.overlay_window(ctx);

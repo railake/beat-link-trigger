@@ -52,6 +52,8 @@ pub struct App {
     pub triggers: Arc<TriggerEngine>,
     pub carabiner: Arc<Carabiner>,
     pub simulator: Arc<Simulator>,
+    /// Timecode vinyl control of a simulated player.
+    pub dvs: Arc<crate::dvs::DvsEngine>,
     pub shows: RwLock<Vec<Arc<ShowRunner>>>,
     overlay: Mutex<Option<OverlayServer>>,
     playlist: Mutex<Option<PlaylistWriter>>,
@@ -113,6 +115,7 @@ impl App {
                     app.handle_sim_event(e);
                 }
             }));
+            let dvs = crate::dvs::DvsEngine::new(simulator.clone(), settings.dvs.clone());
             App {
                 me: me.clone(),
                 settings: RwLock::new(settings.clone()),
@@ -123,6 +126,7 @@ impl App {
                 triggers,
                 carabiner,
                 simulator,
+                dvs,
                 shows: RwLock::new(Vec::new()),
                 overlay: Mutex::new(None),
                 playlist: Mutex::new(None),
@@ -142,6 +146,9 @@ impl App {
             if let Err(e) = app.open_show(&path) {
                 log::error!("Unable to open show {path:?}: {e}");
             }
+        }
+        if settings.dvs.enabled {
+            app.dvs.start_in_background();
         }
         app.apply_services();
         app
@@ -498,6 +505,7 @@ impl App {
         let mut s = self.settings.read().clone();
         s.triggers = self.triggers.configs();
         s.shows = self.shows.read().iter().filter_map(|r| r.path.clone()).collect();
+        s.dvs = self.dvs.config();
         s
     }
 
@@ -505,6 +513,7 @@ impl App {
     pub fn apply_settings(&self, settings: Settings) {
         *self.settings.write() = settings.clone();
         self.carabiner.configure(&settings.carabiner);
+        self.dvs.set_config(settings.dvs.clone());
         self.sync_archives();
         self.triggers.load(&settings);
         self.apply_services();
@@ -621,6 +630,7 @@ impl App {
     /// Shut everything down (running shutdown expressions).
     pub fn shutdown(&self) {
         self.go_offline();
+        self.dvs.stop();
         self.simulator.stop();
         let shows: Vec<Arc<ShowRunner>> = std::mem::take(&mut *self.shows.write());
         for s in shows {
