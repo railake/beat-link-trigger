@@ -4,16 +4,19 @@
 //! media they are on.
 
 use super::super::icons::Icon;
-use super::super::theme::{pal, R_LARGE};
+use super::super::theme::pal;
 use super::super::widgets;
-use super::{details, filters, remap_source, table, tree, Action};
+use super::{
+    filters, inspector, load_progress, remap_source, search_controls, table, table_frame, tree,
+    Action,
+};
 use crate::app::App;
 use crate::rekordbox::browse::{self, Column, Query, Row, Source};
 use crate::rekordbox::device::{MediaLibraries, MediaLibrary, MediaState, Via};
 use crate::rekordbox::loader::{DeckLoader, LoadStatus, Media};
 use crate::rekordbox::BrowserPrefs;
 use beat_link::packets::TrackSourceSlot;
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use eframe::egui::{self, Frame, Margin, RichText, Ui};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -270,51 +273,17 @@ impl MediaPage {
             self.reading_state(ui, media);
             return;
         };
-        let inspector = Frame::new()
-            .fill(pal::BG_CARD.get())
-            .corner_radius(CornerRadius::same(R_LARGE))
-            .inner_margin(Margin::same(14))
-            .stroke(Stroke::new(1.0_f32, pal::SEPARATOR));
-        egui::SidePanel::right("pm-inspector")
-            .frame(inspector)
-            .default_width(290.0)
-            .width_range(220.0..=480.0)
-            .resizable(true)
-            .show_separator_line(false)
-            .show_inside(ui, |ui| match self.selected {
-                Some(track) => {
-                    let playlists = match &self.selected_playlists {
-                        Some((t, p)) if *t == track => p.clone(),
-                        _ => {
-                            let p = current.library.playlists_containing(track);
-                            self.selected_playlists = Some((track, p.clone()));
-                            p
-                        }
-                    };
-                    details::show(
-                        ui,
-                        &current.library,
-                        track,
-                        &playlists,
-                        &self.loader.decks(),
-                        &mut actions,
-                    );
-                }
-                None => widgets::empty_state(
-                    ui,
-                    "♫",
-                    "No track selected",
-                    "Select a track to see its details and load it onto a deck.",
-                    |_| {},
-                ),
-            });
+        inspector(
+            ui,
+            "pm-inspector",
+            &current.library,
+            self.selected,
+            &mut self.selected_playlists,
+            &self.loader.decks(),
+            &mut actions,
+        );
         egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin {
-                left: 10,
-                right: 14,
-                top: 0,
-                bottom: 0,
-            }))
+            .frame(table_frame())
             .show_inside(ui, |ui| {
                 let decks = self.loader.decks();
                 let default_deck = if decks.iter().any(|d| d.number == self.deck) {
@@ -357,16 +326,10 @@ impl MediaPage {
                         self.libraries.read(&media);
                     }
                 }
-                let filter = if self.query.filter.is_active() { RichText::new("Filter •").color(pal::ACCENT) } else { RichText::new("Filter") };
-                ui.toggle_value(&mut self.show_filters, filter).on_hover_text("Filter by rating, color, BPM and key");
-                if !self.query.search.is_empty() && ui.small_button("Clear").on_hover_text("Clear the search").clicked() {
-                    self.query.search.clear();
-                }
-                let search = ui.add(egui::TextEdit::singleline(&mut self.query.search).hint_text("Search").desired_width(220.0));
-                if search.changed() {
+                let hover = "Filter by rating, color, BPM and key";
+                if search_controls(ui, &mut self.query, &mut self.show_filters, hover) {
                     self.scroll_to_selected = true;
                 }
-                search.on_hover_text("Matches every word across title, artist, album, genre, label, comments and more");
             });
         });
     }
@@ -426,12 +389,7 @@ impl MediaPage {
             return;
         };
         egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin {
-                left: 10,
-                right: 14,
-                top: 0,
-                bottom: 0,
-            }))
+            .frame(table_frame())
             .show_inside(ui, |ui| match self.libraries.state(&m) {
                 Some(MediaState::Failed(e)) => {
                     let mut retry = false;
@@ -485,16 +443,7 @@ impl MediaPage {
                         widgets::hint(ui, "Tracks load straight from the media they are on, onto any deck linked to its player.");
                     }
                 },
-                LoadStatus::Working(m) => {
-                    ui.spinner();
-                    ui.label(RichText::new(m).color(pal::TEXT_DIM));
-                }
-                LoadStatus::Done(m) => {
-                    ui.label(RichText::new(m).color(pal::OK));
-                }
-                LoadStatus::Failed(m) => {
-                    ui.label(RichText::new(m).color(pal::ERR));
-                }
+                other => load_progress(ui, &other),
             }
             if let Some(read) = self.current.as_ref().and_then(|c| c.library.loaded_at) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -11,15 +11,15 @@ mod paint;
 mod table;
 mod tree;
 
-use super::theme::{pal, R_LARGE};
+use super::theme::pal;
 use super::{dialogs, widgets};
 use crate::app::App;
 use crate::rekordbox::browse::{self, Query, Row, Source};
-use crate::rekordbox::loader::{DeckLoader, LoadStatus};
+use crate::rekordbox::loader::{Deck, DeckLoader, LoadStatus};
 use crate::rekordbox::model::Tree;
 use crate::rekordbox::share::ShareStatus;
 use crate::rekordbox::{self, BrowserPrefs, Library, LibraryError};
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use eframe::egui::{self, Frame, Margin, RichText, Ui};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -300,51 +300,17 @@ impl CollectionPage {
                 };
                 tree::show(ui, &ctx, &mut actions);
             });
-        let inspector = Frame::new()
-            .fill(pal::BG_CARD.get())
-            .corner_radius(CornerRadius::same(R_LARGE))
-            .inner_margin(Margin::same(14))
-            .stroke(Stroke::new(1.0_f32, pal::SEPARATOR));
-        egui::SidePanel::right("rb-inspector")
-            .frame(inspector)
-            .default_width(290.0)
-            .width_range(220.0..=480.0)
-            .resizable(true)
-            .show_separator_line(false)
-            .show_inside(ui, |ui| match self.selected {
-                Some(track) => {
-                    let playlists = match &self.selected_playlists {
-                        Some((t, p)) if *t == track => p.clone(),
-                        _ => {
-                            let p = library.playlists_containing(track);
-                            self.selected_playlists = Some((track, p.clone()));
-                            p
-                        }
-                    };
-                    details::show(
-                        ui,
-                        &library,
-                        track,
-                        &playlists,
-                        &self.loader.decks(),
-                        &mut actions,
-                    );
-                }
-                None => widgets::empty_state(
-                    ui,
-                    "♫",
-                    "No track selected",
-                    "Select a track to see its details and load it onto a deck.",
-                    |_| {},
-                ),
-            });
+        inspector(
+            ui,
+            "rb-inspector",
+            &library,
+            self.selected,
+            &mut self.selected_playlists,
+            &self.loader.decks(),
+            &mut actions,
+        );
         egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin {
-                left: 10,
-                right: 14,
-                top: 0,
-                bottom: 0,
-            }))
+            .frame(table_frame())
             .show_inside(ui, |ui| {
                 let decks = self.loader.decks();
                 let ctx = table::TableContext {
@@ -390,16 +356,10 @@ impl CollectionPage {
                 }
                 ui.toggle_value(&mut self.show_setup, "Database").on_hover_text("Which database to read");
                 self.share_switch(ui);
-                let filter = if self.query.filter.is_active() { RichText::new("Filter •").color(pal::ACCENT) } else { RichText::new("Filter") };
-                ui.toggle_value(&mut self.show_filters, filter).on_hover_text("Filter by My Tag, rating, color, BPM and key");
-                if !self.query.search.is_empty() && ui.small_button("Clear").on_hover_text("Clear the search").clicked() {
-                    self.query.search.clear();
-                }
-                let search = ui.add(egui::TextEdit::singleline(&mut self.query.search).hint_text("Search").desired_width(220.0));
-                if search.changed() {
+                let hover = "Filter by My Tag, rating, color, BPM and key";
+                if search_controls(ui, &mut self.query, &mut self.show_filters, hover) {
                     self.scroll_to_selected = true;
                 }
-                search.on_hover_text("Matches every word across title, artist, album, genre, label, comments and more");
             });
         });
     }
@@ -517,16 +477,7 @@ impl CollectionPage {
                     };
                     widgets::hint(ui, hint);
                 }
-                LoadStatus::Working(m) => {
-                    ui.spinner();
-                    ui.label(RichText::new(m).color(pal::TEXT_DIM));
-                }
-                LoadStatus::Done(m) => {
-                    ui.label(RichText::new(m).color(pal::OK));
-                }
-                LoadStatus::Failed(m) => {
-                    ui.label(RichText::new(m).color(pal::ERR));
-                }
+                other => load_progress(ui, &other),
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.share_state(ui);
@@ -665,6 +616,108 @@ fn remap_source(old: Option<&Library>, new: &Library, source: &Source) -> Source
     mapped
         .filter(|s| source_still_valid(new, s))
         .unwrap_or(Source::Collection)
+}
+
+/// The inspector at the right of a library page: the selected track's details,
+/// or a hint to select one. `selected_playlists` caches the playlists holding it.
+fn inspector(
+    ui: &mut Ui,
+    id: &str,
+    library: &Library,
+    selected: Option<usize>,
+    selected_playlists: &mut Option<(usize, Vec<String>)>,
+    decks: &[Deck],
+    actions: &mut Vec<Action>,
+) {
+    egui::SidePanel::right(id.to_owned())
+        .frame(widgets::card())
+        .default_width(290.0)
+        .width_range(220.0..=480.0)
+        .resizable(true)
+        .show_separator_line(false)
+        .show_inside(ui, |ui| match selected {
+            Some(track) => {
+                let playlists = match selected_playlists {
+                    Some((t, p)) if *t == track => p.clone(),
+                    _ => {
+                        let p = library.playlists_containing(track);
+                        *selected_playlists = Some((track, p.clone()));
+                        p
+                    }
+                };
+                details::show(ui, library, track, &playlists, decks, actions);
+            }
+            None => widgets::empty_state(
+                ui,
+                "♫",
+                "No track selected",
+                "Select a track to see its details and load it onto a deck.",
+                |_| {},
+            ),
+        });
+}
+
+/// The frame of the track table, beside the inspector.
+fn table_frame() -> Frame {
+    Frame::new().inner_margin(Margin {
+        left: 10,
+        right: 14,
+        top: 0,
+        bottom: 0,
+    })
+}
+
+/// The search box with its Clear and Filter buttons, laid out right to left in a
+/// page header. Returns true when the search text changed.
+fn search_controls(
+    ui: &mut Ui,
+    query: &mut Query,
+    show_filters: &mut bool,
+    filter_hover: &str,
+) -> bool {
+    let filter = if query.filter.is_active() {
+        RichText::new("Filter •").color(pal::ACCENT)
+    } else {
+        RichText::new("Filter")
+    };
+    ui.toggle_value(show_filters, filter)
+        .on_hover_text(filter_hover);
+    if !query.search.is_empty()
+        && ui
+            .small_button("Clear")
+            .on_hover_text("Clear the search")
+            .clicked()
+    {
+        query.search.clear();
+    }
+    let search = ui.add(
+        egui::TextEdit::singleline(&mut query.search)
+            .hint_text("Search")
+            .desired_width(220.0),
+    );
+    let changed = search.changed();
+    search.on_hover_text(
+        "Matches every word across title, artist, album, genre, label, comments and more",
+    );
+    changed
+}
+
+/// A track load under way, done or failed, in a page footer (not the idle state,
+/// which each page words its own way).
+fn load_progress(ui: &mut Ui, status: &LoadStatus) {
+    match status {
+        LoadStatus::Idle => {}
+        LoadStatus::Working(m) => {
+            ui.spinner();
+            ui.label(RichText::new(m).color(pal::TEXT_DIM));
+        }
+        LoadStatus::Done(m) => {
+            ui.label(RichText::new(m).color(pal::OK));
+        }
+        LoadStatus::Failed(m) => {
+            ui.label(RichText::new(m).color(pal::ERR));
+        }
+    }
 }
 
 #[cfg(test)]
